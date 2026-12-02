@@ -1,0 +1,85 @@
+"""Read the card name and collector number with Tesseract (OCR-first path).
+
+Uses the tesseract CLI directly so there is no extra Python dependency.
+"""
+import re
+import shutil
+import subprocess
+
+import cv2
+
+from . import card as cardmod
+from . import config
+
+# "025/165", "25 / 165", "SV049/SV094", "TG05/TG30", "GG12/GG70"
+NUMBER_RE = re.compile(r"\b([A-Z]{0,3}\d{1,3})\s*/\s*([A-Z]{0,3}\d{1,3})\b")
+# Card-type prefixes Tesseract picks up before the name
+NAME_PREFIXES = ("BASIC", "STAGE 1", "STAGE 2", "STAGE1", "STAGE2", "VSTAR", "VMAX")
+
+
+def available():
+    return shutil.which("tesseract") is not None
+
+
+def _prep(img_bgr, scale=2.0):
+    """Upscale + binarise: Tesseract wants dark text on light, ~30px tall."""
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if bw.mean() < 127:  # white text on dark (e.g. some full arts): invert
+        bw = 255 - bw
+    return bw
+
+
+def _tesseract(img_gray, psm=7, whitelist=None):
+    ok, png = cv2.imencode(".png", img_gray)
+    if not ok:
+        return ""
+    cmd = ["tesseract", "stdin", "stdout", "--psm", str(psm), "-l", "eng"]
+    if whitelist:
+        cmd += ["-c", f"tessedit_char_whitelist={whitelist}"]
+    try:
+        r = subprocess.run(cmd, input=png.tobytes(), capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.decode("utf-8", "ignore").strip()
+
+
+def clean_name(raw):
+    """'Basic  Pikachu ex 120HP' -> 'Pikachu ex'."""
+    text = re.sub(r"[^A-Za-z0-9'\-\. é&]", " ", raw)
+    text = re.sub(r"\s+", " ", text).strip()
+    upper = text.upper()
+    for p in NAME_PREFIXES:
+        if upper.startswith(p + " "):
+            text = text[len(p) + 1:]
+            break
+    text = re.sub(r"\s*\d+\s*HP.*$", "", text, flags=re.I)  # trailing HP
+    text = re.sub(r"\s+\d+$", "", text)
+    return text.strip(" -.")
+
+
+def parse_number(raw):
+    """Return (number, set_total) like ('25', '165'), stripping leading zeros."""
+    m = NUMBER_RE.search(raw.upper().replace("O", "0"))
+    if not m:
+        return None, None
+    num, total = m.groups()
+    strip = lambda s: re.sub(r"^([A-Z]*)0+(\d)", r"\1\2", s)
+    return strip(num), strip(total)
+
+
+def read_card(card_bgr):
+    """Return dict(name, number, set_total, raw_name, raw_number)."""
+    raw_name = _tesseract(_prep(cardmod.crop(card_bgr, config.NAME_BOX)), psm=7)
+    number = total = None
+    raw_number = ""
+    for box in config.NUMBER_BOXES:
+        raw_number = _tesseract(
+            _prep(cardmod.crop(card_bgr, box), scale=3.0), psm=6,
+            whitelist="0123456789/ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        number, total = parse_number(raw_number)
+        if number:
+            break
+    return dict(name=clean_name(raw_name), number=number, set_total=total,
+                raw_name=raw_name, raw_number=raw_number)
