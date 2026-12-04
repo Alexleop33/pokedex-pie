@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import queue
+import signal
 import threading
 import time
 from pathlib import Path
@@ -540,18 +541,34 @@ class App:
     def run(self):
         buttons = self.buttons()
         state_key = None
+        last_draw = 0.0
+        # `kill -USR1 <pid>` saves what's on screen to data/screenshot.png (remote debugging)
+        self.want_shot = False
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, lambda *_: setattr(self, "want_shot", True))
         try:
             while True:
                 key = (self.state, self.confirm_delete)
                 if key != state_key:  # rebuild the button column when the screen changes
                     buttons, state_key = self.buttons(), key
-                for ev in pygame.event.get():
+                events = pygame.event.get()
+                for ev in events:
                     self.handle(ev, buttons)
+                had_result = not self.results.empty()
                 self.poll_results()
                 if self.state == "scan":
                     self.update_preview()
-                self.draw(buttons)
-                self.clock.tick(15 if self.state == "scan" else 30)
+                # Redraw only when something can have changed: keeps the Pi Zero cool
+                now = time.time()
+                if events or had_result or self.busy or self.state == "scan" \
+                        or self.want_shot or now - last_draw > 1.0:
+                    self.draw(buttons)
+                    last_draw = now
+                    if self.want_shot:
+                        self.want_shot = False
+                        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+                        pygame.image.save(self.surf, str(config.DATA_DIR / "screenshot.png"))
+                self.clock.tick(12 if self.state == "scan" else 30)
         except SystemExit:
             pass
         finally:
