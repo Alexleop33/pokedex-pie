@@ -1,10 +1,12 @@
-"""Full-screen Pokédex UI (800x480), pygame.
+"""Full-screen Pokédex UI (800x480 landscape), pygame.
 
   python -m pokedex.gui            # PC: window, mouse = touch, webcam or image file
   python -m pokedex.gui --fullscreen
 
 On the Pi it runs from systemd on KMS/DRM (no desktop) and reads the USB
 touchscreen through evdev (see pokedex/touch.py and pi/pokedex.service).
+
+Screens: home, scan, card, collection (with search), search (online lookup).
 """
 import argparse
 import json
@@ -30,25 +32,39 @@ from .store import Store  # noqa: E402
 
 W, H = 800, 480
 
-# --- Look --------------------------------------------------------------------
-RED = (206, 22, 36)
-RED_DARK = (140, 8, 20)
-RED_LIGHT = (236, 70, 70)
-BEZEL = (226, 226, 222)
-SCREEN = (16, 30, 38)
-SCREEN_LINE = (40, 70, 80)
-TEXT = (226, 244, 236)
-TEXT_DIM = (130, 170, 165)
-BLUE = (40, 160, 255)
-BLUE_DARK = (10, 70, 150)
-YELLOW = (255, 206, 30)
-GREEN = (70, 210, 100)
-BLACK = (20, 20, 24)
+# --- Look: classic red handheld, glossy blue lens, off-white bezel ----------------
+RED = (220, 10, 45)
+RED_DARK = (150, 0, 24)
+RED_EDGE = (105, 0, 16)
+RED_HI = (244, 72, 88)
+BEZEL = (224, 224, 220)
+BEZEL_SHADE = (176, 176, 172)
+SCREEN = (20, 34, 40)
+SCREEN_GRID = (26, 44, 50)
+SCREEN_LINE = (44, 74, 82)
+TEXT = (228, 244, 238)
+TEXT_DIM = (136, 172, 168)
+LENS = (40, 150, 240)
+LENS_DARK = (12, 70, 160)
+BLUE = (59, 155, 240)
+BLUE_DARK = (22, 86, 168)
+GREEN = (77, 190, 96)
+GREEN_DARK = (30, 110, 50)
+YELLOW = (250, 204, 64)
+YELLOW_DARK = (172, 128, 10)
+ORANGE = (240, 90, 40)
+ORANGE_DARK = (150, 40, 10)
+BLACK = (22, 22, 26)
 WHITE = (250, 250, 250)
+KEY = (236, 236, 232)
+KEY_DARK = (160, 160, 156)
 
-PANEL = pygame.Rect(18, 84, 560, 380)       # grey bezel
-VIEW = PANEL.inflate(-28, -36).move(0, 4)    # dark screen inside the bezel
-SIDE_X, SIDE_W = 596, 186                    # right-hand button column
+PANEL = pygame.Rect(16, 84, 560, 384)          # bezel around the screen
+VIEW = pygame.Rect(PANEL.x + 14, PANEL.y + 22, PANEL.w - 28, PANEL.h - 50)
+SIDE_X, SIDE_W = 600, 182                      # button column on the other "half"
+KB_RECT = pygame.Rect(0, H - 232, W, 232)       # on-screen keyboard
+KB_PANEL = pygame.Rect(10, 80, W - 20, KB_RECT.y - 86)
+KB_VIEW = pygame.Rect(KB_PANEL.x + 12, KB_PANEL.y + 10, KB_PANEL.w - 24, KB_PANEL.h - 20)
 
 _fonts = {}
 
@@ -67,6 +83,7 @@ def font(size):
 
 def text(surf, s, pos, size=20, color=TEXT, anchor="topleft", max_w=None):
     f = font(size)
+    s = str(s)
     if max_w and f.size(s)[0] > max_w:
         while s and f.size(s + "…")[0] > max_w:
             s = s[:-1]
@@ -92,22 +109,110 @@ def ago(ts):
     return f"{m // 60} h ago" if m < 1440 else f"{m // 1440} d ago"
 
 
+def bevel(surf, rect, color, dark, pressed=False, radius=16, fg=WHITE, label=None, size=24):
+    """Chunky handheld-style button: dark base, raised face, black outline."""
+    face = rect.move(0, 5 if pressed else 0)
+    pygame.draw.rect(surf, BLACK, rect.move(0, 7), border_radius=radius)
+    pygame.draw.rect(surf, dark, rect.move(0, 5), border_radius=radius)
+    pygame.draw.rect(surf, color, face, border_radius=radius)
+    hi = face.inflate(-14, 0)
+    hi.height, hi.y = 4, face.y + 5
+    pygame.draw.rect(surf, tuple(min(255, c + 40) for c in color), hi, border_radius=2)
+    pygame.draw.rect(surf, BLACK, face, 3, border_radius=radius)
+    if label:
+        while size > 12 and font(size).size(label)[0] > rect.w - 20:
+            size -= 2  # fonts differ between Windows and the Pi: shrink to fit
+        text(surf, label, face.center, size, fg, "center")
+
+
 class Button:
-    def __init__(self, label, action, color=BLUE, dark=BLUE_DARK, h=74):
-        self.label, self.action, self.color, self.dark, self.h = label, action, color, dark, h
+    def __init__(self, label, action, color=BLUE, dark=BLUE_DARK, h=70, fg=WHITE):
+        self.label, self.action, self.color, self.dark, self.h, self.fg = \
+            label, action, color, dark, h, fg
         self.rect = pygame.Rect(0, 0, SIDE_W, h)
         self.pressed = False
 
     def draw(self, surf):
-        r = self.rect.move(0, 5 if self.pressed else 0)
-        pygame.draw.rect(surf, BLACK, self.rect.move(0, 7), border_radius=16)   # shadow
-        pygame.draw.rect(surf, self.dark, self.rect.move(0, 5), border_radius=16)
-        pygame.draw.rect(surf, self.color, r, border_radius=16)
-        pygame.draw.rect(surf, BLACK, r, 3, border_radius=16)
-        size = 24
-        while size > 14 and font(size).size(self.label)[0] > self.rect.w - 24:
-            size -= 2  # fonts differ between Windows and the Pi: shrink to fit
-        text(surf, self.label, r.center, size, WHITE, "center")
+        bevel(surf, self.rect, self.color, self.dark, self.pressed, fg=self.fg, label=self.label)
+
+
+class Keyboard:
+    """On-screen keyboard. Also takes typing from a real keyboard (PC dev)."""
+    ABC = ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"]
+    SYM = ["1234567890", "-'.&/#:", "!?,()+"]
+    KW, KH, GAP = 70, 46, 8
+
+    def __init__(self, title, value, on_change=None, on_done=None, max_len=60):
+        self.title, self.value, self.max_len = title, value, max_len
+        self.on_change, self.on_done = on_change, on_done
+        self.symbols = False
+        self.pressed = None
+        self.layout()
+
+    def layout(self):
+        kw, kh, gap = self.KW, self.KH, self.GAP
+        self.keys = []
+        top = KB_RECT.y + 12
+        for r, row in enumerate(self.SYM if self.symbols else self.ABC):
+            extra = int(kw * 1.6) + gap if r == 2 else 0
+            x = (W - (len(row) * (kw + gap) - gap + extra)) // 2
+            for ch in row:
+                self.keys.append((pygame.Rect(x, top + r * (kh + gap), kw, kh), ch))
+                x += kw + gap
+            if r == 2:
+                self.keys.append((pygame.Rect(x, top + r * (kh + gap), int(kw * 1.6), kh), "DEL"))
+        bottom = [("ABC" if self.symbols else "123", 110), ("SPACE", 320),
+                  ("CLEAR", 120), ("DONE", 160)]
+        x = (W - (sum(w for _, w in bottom) + gap * (len(bottom) - 1))) // 2
+        for label, w in bottom:
+            self.keys.append((pygame.Rect(x, top + 3 * (kh + gap), w, kh), label))
+            x += w + gap
+
+    def key_at(self, pos):
+        for rect, label in self.keys:
+            if rect.inflate(self.GAP, self.GAP).collidepoint(pos):
+                return label
+        return None
+
+    def _set(self, value):
+        self.value = value[:self.max_len]
+        if self.on_change:
+            self.on_change(self.value)
+
+    def type(self, chars):
+        v = self.value
+        for ch in chars:
+            # capitalise the first letter only, like a phone keyboard
+            v += ch.upper() if not v else ch.lower()
+        self._set(v)
+
+    def press(self, label):
+        if label == "DEL":
+            self._set(self.value[:-1])
+        elif label == "SPACE":
+            if self.value and not self.value.endswith(" "):
+                self._set(self.value + " ")
+        elif label == "CLEAR":
+            self._set("")
+        elif label in ("123", "ABC"):
+            self.symbols = not self.symbols
+            self.layout()
+        elif label == "DONE":
+            if self.on_done:
+                self.on_done(self.value.strip())
+        else:
+            self.type(label)
+
+    def draw(self, surf):
+        pygame.draw.rect(surf, RED_DARK, KB_RECT)
+        pygame.draw.line(surf, RED_EDGE, (0, KB_RECT.y), (W, KB_RECT.y), 4)
+        styles = {"DONE": (GREEN, GREEN_DARK, WHITE), "CLEAR": (ORANGE, ORANGE_DARK, WHITE),
+                  "123": (YELLOW, YELLOW_DARK, BLACK), "ABC": (YELLOW, YELLOW_DARK, BLACK),
+                  "DEL": (BLUE, BLUE_DARK, WHITE)}
+        for rect, label in self.keys:
+            color, dark, fg = styles.get(label, (KEY, KEY_DARK, BLACK))
+            bevel(surf, rect, color, dark, self.pressed == label, radius=10, fg=fg,
+                  label="" if label == "SPACE" else label, size=22)
 
 
 class App:
@@ -125,6 +230,7 @@ class App:
         self.results = queue.Queue()
         self.busy = None              # status text while a worker runs
         self.state = "home"
+        self.back_to = "home"         # where BACK goes from the card screen
         self.cam = None
         self.cam_tried = False
         self.test_image = image
@@ -132,15 +238,22 @@ class App:
         self.card = None              # normalised card dict being shown
         self.card_img = None          # pygame surface
         self.card_new = False
+        self.card_qty = 0
+        self.card_notes = ""
         self.message = ""
         self.scroll = 0
         self.drag_from = None
         self.confirm_delete = False
-        self.blink = 0
         self.stats_cache = None
         self.rows_cache = None
-        self.card_qty = 0
         self.last_scan = None
+        self.kb = None                # Keyboard while one is open
+        self.query = ""               # collection filter
+        self.net_query = ""           # online search text
+        self.net_results = []
+        self.net_note = ""
+        self.list_hits = []
+        self.field_hits = {}
 
     # --- workers ---------------------------------------------------------------
     def run_job(self, status, fn, *args):
@@ -199,13 +312,30 @@ class App:
         return fallback
 
     def job_open_card(self, card_id):
+        """Open any card: from the local cache, else fetched from TCGdex."""
         store = Store()
         row, owned = store.get_card(card_id), store.owned(card_id)
-        c = json.loads(row["data"]) if row and row["data"] else {"id": card_id, "name": card_id}
+        if row and row["data"]:
+            c = json.loads(row["data"])
+        else:
+            try:
+                c = api.get_card(card_id)
+            except api.Offline:
+                return ("fail", "Offline: can't load that card right now")
+            store.upsert_card(c)
+            store.save_price(card_id, c["prices"])
         prices, at, stale = api.prices_for(store, card_id)  # refreshes if old
         c["prices"] = prices or {}
         c["_price_at"], c["_stale"] = at, stale
         return ("card", c, False, self._card_image_path(c, owned["scan_path"] if owned else None))
+
+    def job_net_search(self, q):
+        try:
+            return ("net", api.search_online(q), "")
+        except api.Offline:
+            local = [{"id": r["id"], "name": r["name"], "number": r["number"],
+                      "set_name": r["set_name"]} for r in Store().search_local(q)]
+            return ("net", local, "Offline: showing cards saved on this Pokédex")
 
     def poll_results(self):
         try:
@@ -219,7 +349,12 @@ class App:
             return
         if payload[0] == "fail":
             self.message = payload[1]
-            speech.say("Card not recognised")
+            return
+        if payload[0] == "net":
+            _, self.net_results, self.net_note = payload
+            self.scroll = 0
+            if not self.net_results and not self.net_note:
+                self.net_note = f"No cards called “{self.net_query}”"
             return
         _, self.card, self.card_new, img_path = payload
         self.card.setdefault("_price_at", time.time())
@@ -227,51 +362,95 @@ class App:
         if img_path:
             try:
                 img = pygame.image.load(str(img_path)).convert()
-                scale = min(196 / img.get_width(), (VIEW.h - 24) / img.get_height())
+                scale = min(196 / img.get_width(), (VIEW.h - 20) / img.get_height())
                 self.card_img = pygame.transform.smoothscale(
                     img, (int(img.get_width() * scale), int(img.get_height() * scale)))
             except pygame.error:
                 pass
-        self.last_scan = self.card.get("name")
-        self.card_qty = self.owned_qty()
+        if self.card_new or self.state == "scan":
+            self.last_scan = self.card.get("name")
+        self.back_to = self.state if self.state in ("collection", "search") else "home"
         self.confirm_delete = False
         self.goto("card")
+        self.invalidate()
 
     # --- navigation ------------------------------------------------------------
     def goto(self, state):
         if self.state == "scan" and state != "scan" and self.cam:
             self.cam.close()
             self.cam, self.cam_tried, self.preview = None, False, None
+        self.kb = None
         self.state, self.message = state, self.message if state == "card" else ""
-        if state == "collection":
+        if state in ("collection", "search"):
             self.scroll = 0
 
     def buttons(self):
+        if self.kb:
+            return []  # the keyboard takes over the bottom of the screen
         B = Button
         if self.state == "home":
-            bs = [B("SCAN", lambda: self.goto("scan")),
-                  B("COLLECTION", lambda: self.goto("collection"), YELLOW, (170, 130, 0))]
+            bs = [B("SCAN", lambda: self.goto("scan"), GREEN, GREEN_DARK),
+                  B("SEARCH", lambda: self.goto("search")),
+                  B("COLLECTION", lambda: self.goto("collection"), YELLOW, YELLOW_DARK, fg=BLACK)]
             if not IS_PI:
-                bs.append(B("QUIT", self.quit, RED_LIGHT, RED_DARK))
+                bs.append(B("QUIT", self.quit, ORANGE, ORANGE_DARK))
         elif self.state == "scan":
-            bs = [B("CAPTURE", self.capture, GREEN, (20, 120, 50))]
+            bs = [B("CAPTURE", self.capture, GREEN, GREEN_DARK)]
             if not IS_PI:
-                bs.append(B("LOAD IMAGE", self.load_image, YELLOW, (170, 130, 0)))
-            bs.append(B("BACK", lambda: self.goto("home"), RED_LIGHT, RED_DARK))
+                bs.append(B("LOAD IMAGE", self.load_image, YELLOW, YELLOW_DARK, fg=BLACK))
+            bs.append(B("BACK", lambda: self.goto("home"), ORANGE, ORANGE_DARK))
         elif self.state == "card":
-            bs = [B("+1", lambda: self.change_qty(+1), GREEN, (20, 120, 50), 62),
-                  B("−1", lambda: self.change_qty(-1), YELLOW, (170, 130, 0), 62),
-                  B("SURE?" if self.confirm_delete else "DELETE", self.delete_card,
-                    RED_LIGHT, RED_DARK, 62),
-                  B("BACK", lambda: self.goto("home"), BLUE, BLUE_DARK, 62)]
+            if self.card_qty:
+                bs = [B("+1", lambda: self.change_qty(+1), GREEN, GREEN_DARK, 58),
+                      B("−1", lambda: self.change_qty(-1), YELLOW, YELLOW_DARK, 58, BLACK),
+                      B("NOTE", self.edit_note, BLUE, BLUE_DARK, 58),
+                      B("SURE?" if self.confirm_delete else "DELETE", self.delete_card,
+                        ORANGE, ORANGE_DARK, 58)]
+            else:
+                bs = [B("ADD", lambda: self.change_qty(+1), GREEN, GREEN_DARK, 58)]
+            bs.append(B("BACK", lambda: self.goto(self.back_to), RED_HI, RED_DARK, 58))
+        elif self.state == "search":
+            bs = [B("TYPE", lambda: self.open_kb("net")),
+                  B("BACK", lambda: self.goto("home"), ORANGE, ORANGE_DARK)]
         else:  # collection
-            bs = [B("SCAN", lambda: self.goto("scan")),
-                  B("BACK", lambda: self.goto("home"), RED_LIGHT, RED_DARK)]
+            bs = [B("SEARCH", lambda: self.open_kb("collection")),
+                  B("SCAN", lambda: self.goto("scan"), GREEN, GREEN_DARK),
+                  B("BACK", lambda: self.goto("home"), ORANGE, ORANGE_DARK)]
+        gap = 12 if len(bs) > 4 else 16
         y = 96
         for b in bs:
             b.rect.topleft = (SIDE_X, y)
-            y += b.h + 18
+            y += b.h + gap
         return bs
+
+    # --- keyboard ----------------------------------------------------------------
+    def open_kb(self, purpose):
+        self.message = ""
+        if purpose == "collection":
+            def change(v):
+                self.query, self.scroll = v, 0
+            self.kb = Keyboard("Search your collection", self.query, change,
+                               lambda v: self.close_kb())
+        elif purpose == "net":
+            def done(v):
+                self.net_query = v
+                self.close_kb()
+                if v:
+                    self.run_job("Searching…", self.job_net_search, v)
+            self.kb = Keyboard("Search all cards", self.net_query,
+                               lambda v: setattr(self, "net_query", v), done)
+        elif purpose == "note":
+            def done(v):
+                row = self.store.owned(self.card["id"])
+                if row:
+                    self.store.edit_entry(row["row_id"], notes=v)
+                self.close_kb()
+                self.invalidate()
+            self.kb = Keyboard(f"Notes: {self.card.get('name', '')}", self.card_notes,
+                               None, done, max_len=80)
+
+    def close_kb(self):
+        self.kb = None
 
     # --- actions ---------------------------------------------------------------
     def quit(self):
@@ -311,11 +490,13 @@ class App:
         if row is None:
             if delta > 0:
                 self.store.add_to_collection(self.card["id"])
+                speech.say(f"{self.card.get('name', 'Card')} added")
         else:
             self.store.edit_entry(row["row_id"], qty=row["qty"] + delta)
         self.invalidate()
-        if delta < 0 and not self.card_qty:
-            self.goto("collection")
+
+    def edit_note(self):
+        self.open_kb("note")
 
     def delete_card(self):
         if not self.confirm_delete:
@@ -324,16 +505,14 @@ class App:
         row = self.store.owned(self.card["id"])
         if row:
             self.store.delete_entry(row["row_id"])
+        self.confirm_delete = False
         self.invalidate()
-        self.goto("collection")
-
-    def owned_qty(self):
-        row = self.store.owned(self.card["id"]) if self.card else None
-        return row["qty"] if row else 0
 
     def invalidate(self):
         self.stats_cache = self.rows_cache = None
-        self.card_qty = self.owned_qty()
+        row = self.store.owned(self.card["id"]) if self.card else None
+        self.card_qty = row["qty"] if row else 0
+        self.card_notes = (row["notes"] or "") if row else ""
 
     def collection_rows(self):
         if self.rows_cache is None:
@@ -341,6 +520,15 @@ class App:
                 (r, api.headline_price(json.loads(r["price_data"])) if r["price_data"] else None)
                 for r in self.store.list_collection()]
         return self.rows_cache
+
+    def filtered_rows(self):
+        q = self.query.strip().lower()
+        rows = self.collection_rows()
+        if not q:
+            return rows
+        return [(r, p) for r, p in rows
+                if q in (r["name"] or "").lower() or q in (r["set_name"] or "").lower()
+                or q == (r["number"] or "").lower() or q in (r["notes"] or "").lower()]
 
     def stats(self):
         if self.stats_cache is None:
@@ -366,54 +554,150 @@ class App:
         self.preview = pygame.image.frombuffer(rgb.tobytes(), rgb.shape[1::-1], "RGB")
 
     # --- drawing ---------------------------------------------------------------
+    def view(self):
+        return KB_VIEW if self.kb else VIEW
+
     def draw_shell(self):
         s = self.surf
         s.fill(RED)
-        # top band with the classic notch
-        pygame.draw.polygon(s, RED_DARK, [(0, 70), (300, 70), (340, 52), (W, 52), (W, 58),
-                                          (343, 58), (303, 76), (0, 76)])
-        # big blue lens
-        pygame.draw.circle(s, WHITE, (52, 38), 32)
-        pygame.draw.circle(s, BLACK, (52, 38), 32, 3)
-        glow = BLUE if (self.busy and (pygame.time.get_ticks() // 250) % 2) else (20, 120, 230)
-        pygame.draw.circle(s, glow, (52, 38), 24)
-        pygame.draw.circle(s, (170, 220, 255), (44, 30), 7)
-        # three status lights
-        for i, c in enumerate([(240, 40, 40), YELLOW, GREEN]):
-            pygame.draw.circle(s, c, (108 + i * 26, 20), 9)
-            pygame.draw.circle(s, BLACK, (108 + i * 26, 20), 9, 2)
-        text(s, "POKÉDEX", (W - 20, 10), 30, WHITE, "topright")
-        # screen bezel
+        # darker lower edge and the stepped top band
+        pygame.draw.rect(s, RED_DARK, (0, H - 6, W, 6))
+        pygame.draw.polygon(s, RED_DARK, [(0, 70), (300, 70), (340, 50), (W, 50), (W, 58),
+                                          (344, 58), (304, 78), (0, 78)])
+        pygame.draw.line(s, RED_HI, (0, 69), (299, 69), 2)
+        pygame.draw.line(s, RED_HI, (341, 49), (W, 49), 2)
+        # glossy blue lens
+        cx, cy = 50, 38
+        pygame.draw.circle(s, BLACK, (cx, cy), 34)
+        pygame.draw.circle(s, WHITE, (cx, cy), 31)
+        pygame.draw.circle(s, BEZEL_SHADE, (cx, cy), 31, 2)
+        blink = self.busy and (pygame.time.get_ticks() // 250) % 2
+        for r, col in ((25, LENS_DARK), (21, BLUE if blink else LENS), (13, (90, 185, 255))):
+            pygame.draw.circle(s, col, (cx + (25 - r) // 4, cy + (25 - r) // 4), r)
+        pygame.draw.circle(s, BLACK, (cx, cy), 25, 2)
+        pygame.draw.ellipse(s, (215, 240, 255), (cx - 15, cy - 16, 12, 9))
+        # red / yellow / green lights
+        for i, c in enumerate([(236, 40, 50), YELLOW, GREEN]):
+            x = 106 + i * 26
+            pygame.draw.circle(s, BLACK, (x, 20), 10)
+            pygame.draw.circle(s, c, (x, 20), 8)
+            pygame.draw.circle(s, WHITE, (x - 3, 17), 2)
+        text(s, "POKÉDEX", (W - 22, 8), 30, WHITE, "topright")
+        if self.kb:
+            return
+        # hinge between the two halves
+        hinge = pygame.Rect(SIDE_X - 18, 84, 10, H - 96)
+        pygame.draw.rect(s, RED_EDGE, hinge, border_radius=4)
+        for y in range(hinge.y + 20, hinge.bottom - 10, 60):
+            pygame.draw.rect(s, RED_DARK, (hinge.x + 2, y, 6, 28), border_radius=3)
+        # screen bezel: two red dots on top, red button + speaker grille below
+        pygame.draw.rect(s, BLACK, PANEL.move(0, 4), border_radius=14)
         pygame.draw.rect(s, BEZEL, PANEL, border_radius=14)
         pygame.draw.rect(s, BLACK, PANEL, 3, border_radius=14)
-        pygame.draw.circle(s, (240, 40, 40), (PANEL.x + 16, PANEL.y + 11), 4)
-        pygame.draw.circle(s, (240, 40, 40), (PANEL.x + 30, PANEL.y + 11), 4)
-        pygame.draw.rect(s, SCREEN, VIEW, border_radius=6)
-        pygame.draw.rect(s, BLACK, VIEW, 2, border_radius=6)
+        for dx in (PANEL.w // 2 - 12, PANEL.w // 2 + 12):
+            pygame.draw.circle(s, (236, 40, 50), (PANEL.x + dx, PANEL.y + 11), 4)
+        pygame.draw.circle(s, (236, 40, 50), (PANEL.x + 24, PANEL.bottom - 14), 7)
+        pygame.draw.circle(s, BLACK, (PANEL.x + 24, PANEL.bottom - 14), 7, 2)
+        for i in range(4):
+            y = PANEL.bottom - 21 + i * 5
+            pygame.draw.line(s, BLACK, (PANEL.right - 70, y), (PANEL.right - 24, y), 2)
+        self.draw_screen(VIEW)
+
+    def draw_screen(self, v):
+        s = self.surf
+        pygame.draw.rect(s, SCREEN, v, border_radius=6)
+        for x in range(v.x + 20, v.right, 20):  # faint touch-screen grid
+            pygame.draw.line(s, SCREEN_GRID, (x, v.y + 2), (x, v.bottom - 3))
+        for y in range(v.y + 20, v.bottom, 20):
+            pygame.draw.line(s, SCREEN_GRID, (v.x + 2, y), (v.right - 3, y))
+        pygame.draw.rect(s, BLACK, v, 2, border_radius=6)
+
+    def draw_kb_panel(self):
+        s = self.surf
+        pygame.draw.rect(s, BLACK, KB_PANEL.move(0, 4), border_radius=14)
+        pygame.draw.rect(s, BEZEL, KB_PANEL, border_radius=14)
+        pygame.draw.rect(s, BLACK, KB_PANEL, 3, border_radius=14)
+        self.draw_screen(KB_VIEW)
+
+    def draw_field(self, rect, value, placeholder, key, active=False):
+        """Search box. Tapping it opens the keyboard; the X clears it."""
+        s = self.surf
+        pygame.draw.rect(s, WHITE, rect, border_radius=rect.h // 2)
+        pygame.draw.rect(s, BLUE if active else BLACK, rect, 3, border_radius=rect.h // 2)
+        mx, my = rect.x + 22, rect.centery - 2
+        pygame.draw.circle(s, BLACK, (mx, my), 8, 3)          # magnifier
+        pygame.draw.line(s, BLACK, (mx + 6, my + 6), (mx + 12, my + 12), 4)
+        tx = rect.x + 42
+        caret = active and (pygame.time.get_ticks() // 500) % 2
+        if value:
+            r = text(s, value, (tx, rect.centery), 20, BLACK, "midleft", rect.w - 90)
+            if caret:
+                pygame.draw.line(s, BLACK, (r.right + 2, rect.y + 9), (r.right + 2, rect.bottom - 9), 2)
+            cx = rect.right - 22
+            pygame.draw.circle(s, KEY_DARK, (cx, rect.centery), 12)
+            pygame.draw.line(s, WHITE, (cx - 5, rect.centery - 5), (cx + 5, rect.centery + 5), 3)
+            pygame.draw.line(s, WHITE, (cx - 5, rect.centery + 5), (cx + 5, rect.centery - 5), 3)
+            self.field_hits[key + ":clear"] = pygame.Rect(cx - 18, rect.y, 36, rect.h)
+        else:
+            text(s, placeholder, (tx, rect.centery), 18, KEY_DARK, "midleft", rect.w - 60)
+            if caret:
+                pygame.draw.line(s, BLACK, (tx, rect.y + 9), (tx, rect.bottom - 9), 2)
+        self.field_hits[key] = rect
+
+    def draw_list(self, v, rows, empty):
+        """rows: (title, subtitle, right_a, colour_a, right_b, colour_b, hit_key)."""
+        s = self.surf
+        self.list_hits = []
+        if not rows:
+            text(s, empty, v.center, 20, TEXT_DIM, "center", v.w - 30)
+            return
+        row_h = 50 if self.kb else 56
+        self.scroll = max(0, min(self.scroll, max(0, len(rows) * row_h - v.h)))
+        s.set_clip(v)
+        for i, (title, sub, ra, ca, rb, cb, key) in enumerate(rows):
+            y = v.y + i * row_h - self.scroll
+            if y + row_h < v.y or y > v.bottom:
+                continue
+            rect = pygame.Rect(v.x, y, v.w, row_h)
+            self.list_hits.append((rect, key))
+            pygame.draw.line(s, SCREEN_LINE, (v.x + 10, rect.bottom - 1),
+                             (v.right - 10, rect.bottom - 1))
+            right_w = 220 if v.w > 600 else 150
+            text(s, title, (v.x + 14, y + 5), 19, TEXT, max_w=v.w - right_w - 20)
+            text(s, sub, (v.x + 14, y + 29), 14, TEXT_DIM, max_w=v.w - right_w - 20)
+            if ra:
+                text(s, ra, (v.right - 100, y + row_h // 2), 19, ca, "midright")
+            if rb:
+                text(s, rb, (v.right - 12, y + row_h // 2), 19, cb, "midright")
+        s.set_clip(None)
+        if len(rows) * row_h > v.h:  # scroll indicator
+            track = v.inflate(0, -12)
+            bar_h = max(24, track.h * v.h // (len(rows) * row_h))
+            bar_y = track.y + (track.h - bar_h) * self.scroll // max(1, len(rows) * row_h - v.h)
+            pygame.draw.rect(s, SCREEN_LINE, (v.right - 6, bar_y, 3, bar_h), border_radius=2)
 
     def draw_home(self):
         s, v = self.surf, VIEW
         total, unique, value = self.stats()
-        text(s, "Show me a card!", (v.centerx, v.y + 40), 34, TEXT, "midtop")
-        text(s, "Tap SCAN, hold the card under the camera,", (v.centerx, v.y + 100), 18,
+        text(s, "Show me a card!", (v.centerx, v.y + 36), 34, TEXT, "midtop")
+        text(s, "SCAN a card, SEARCH any card online,", (v.centerx, v.y + 94), 18,
              TEXT_DIM, "midtop")
-        text(s, "then tap CAPTURE.", (v.centerx, v.y + 124), 18, TEXT_DIM, "midtop")
-        pygame.draw.line(s, SCREEN_LINE, (v.x + 30, v.y + 170), (v.right - 30, v.y + 170), 2)
+        text(s, "or browse your COLLECTION.", (v.centerx, v.y + 118), 18, TEXT_DIM, "midtop")
+        pygame.draw.line(s, SCREEN_LINE, (v.x + 30, v.y + 162), (v.right - 30, v.y + 162), 2)
         for i, (label, val) in enumerate([("CARDS", str(total)), ("UNIQUE", str(unique)),
                                           ("VALUE", money(value))]):
             cx = v.x + v.w * (i * 2 + 1) // 6
-            text(s, val, (cx, v.y + 190), 30, YELLOW, "midtop")
-            text(s, label, (cx, v.y + 230), 16, TEXT_DIM, "midtop")
+            text(s, val, (cx, v.y + 182), 30, YELLOW, "midtop")
+            text(s, label, (cx, v.y + 222), 15, TEXT_DIM, "midtop")
         if self.last_scan:
-            text(s, f"Last scan: {self.last_scan}", (v.centerx, v.bottom - 40), 18, TEXT_DIM,
+            text(s, f"Last scan: {self.last_scan}", (v.centerx, v.bottom - 36), 17, TEXT_DIM,
                  "midtop", v.w - 40)
 
     def draw_scan(self):
         s, v = self.surf, VIEW
         if self.preview:
             s.blit(self.preview, self.preview.get_rect(center=v.center))
-            # card-shaped guide (63:88) to line the card up with
-            gh = v.h - 40
+            gh = v.h - 40  # card-shaped guide (63:88) to line the card up with
             guide = pygame.Rect(0, 0, int(gh * 63 / 88), gh)
             guide.center = v.center
             pygame.draw.rect(s, YELLOW, guide, 2, border_radius=8)
@@ -424,12 +708,12 @@ class App:
 
     def draw_card(self):
         s, v, c = self.surf, VIEW, self.card
-        x = v.x + 12
+        x = v.x + 10
         if self.card_img:
-            s.blit(self.card_img, (x, v.y + 12))
+            s.blit(self.card_img, (x, v.y + 10))
             x += self.card_img.get_width() + 16
         tx, mw = x, v.right - x - 12
-        y = v.y + 12
+        y = v.y + 10
         if self.card_new:
             text(s, "NEW CARD!", (tx, y), 18, YELLOW)
             y += 26
@@ -445,113 +729,195 @@ class App:
             y = text(s, f"HP {c['hp']}  {' / '.join(c.get('types') or [])}", (tx, y), 18,
                      TEXT_DIM, max_w=mw).bottom + 4
         price = api.headline_price(c.get("prices"))
-        y = text(s, money(price), (tx, y + 10), 40, YELLOW).bottom + 2
+        y = text(s, money(price), (tx, y + 8), 38, YELLOW).bottom + 2
         stale = " (offline)" if c.get("_stale") else ""
-        y = text(s, f"price {ago(c.get('_price_at'))}{stale}", (tx, y), 14, TEXT_DIM).bottom
-        text(s, f"Owned: x{self.card_qty}", (tx, v.bottom - 34), 22, GREEN)
+        text(s, f"price {ago(c.get('_price_at'))}{stale}", (tx, y), 14, TEXT_DIM)
+        if self.card_notes:
+            text(s, f"“{self.card_notes}”", (tx, v.bottom - 58), 15, TEXT, max_w=mw)
+        owned = f"Owned: x{self.card_qty}" if self.card_qty else "Not in your collection"
+        text(s, owned, (tx, v.bottom - 32), 20, GREEN if self.card_qty else TEXT_DIM)
 
     def draw_collection(self):
-        s, v = self.surf, VIEW
-        rows = self.collection_rows()
-        if not rows:
-            text(s, "No cards yet", v.center, 26, TEXT_DIM, "center")
+        v = self.view()
+        field = pygame.Rect(v.x + 8, v.y + 8, v.w - 16, 40)
+        self.draw_field(field, self.query, "Search name, set, number or note",
+                        "collection", bool(self.kb))
+        rows = self.filtered_rows()
+        lst = pygame.Rect(v.x, field.bottom + 6, v.w, v.bottom - field.bottom - 8)
+        if not self.collection_rows():
+            empty = "No cards yet. Scan one!"
+        else:
+            empty = f"No matches for “{self.query}”"
+        if self.query and rows and not self.kb:
+            n = sum(r["qty"] for r, _ in rows)
+            text(self.surf, f"{len(rows)} found, {n} cards", (v.right - 14, v.bottom - 2),
+                 13, TEXT_DIM, "bottomright")
+        self.draw_list(lst, [
+            (r["name"], f"{r['set_name'] or ''}  #{r['number']}", f"x{r['qty']}", GREEN,
+             money(p), YELLOW, ("own", r["card_id"])) for r, p in rows], empty)
+
+    def draw_search(self):
+        v = self.view()
+        field = pygame.Rect(v.x + 8, v.y + 8, v.w - 16, 40)
+        self.draw_field(field, self.net_query, "Search every Pokémon card online",
+                        "net", bool(self.kb))
+        lst = pygame.Rect(v.x, field.bottom + 6, v.w, v.bottom - field.bottom - 8)
+        if self.net_note:
+            text(self.surf, self.net_note, (v.centerx, v.bottom - 4), 13, YELLOW, "midbottom")
+            lst.height -= 18
+        if self.kb and not self.net_results:
+            text(self.surf, "Type a name, then tap DONE", lst.center, 18, TEXT_DIM, "center")
             return
-        row_h = 58
-        max_scroll = max(0, len(rows) * row_h - v.h)
-        self.scroll = max(0, min(self.scroll, max_scroll))
-        s.set_clip(v)
-        self.row_hits = []
-        for i, (r, price) in enumerate(rows):
-            y = v.y + i * row_h - self.scroll
-            if y + row_h < v.y or y > v.bottom:
-                continue
-            rect = pygame.Rect(v.x, y, v.w, row_h)
-            self.row_hits.append((rect, r["card_id"]))
-            pygame.draw.line(s, SCREEN_LINE, (v.x + 10, rect.bottom - 1),
-                             (v.right - 10, rect.bottom - 1))
-            text(s, r["name"], (v.x + 14, y + 6), 20, TEXT, max_w=300)
-            text(s, f"{r['set_name'] or ''}  #{r['number']}", (v.x + 14, y + 32), 14,
-                 TEXT_DIM, max_w=300)
-            text(s, f"x{r['qty']}", (v.right - 130, y + 16), 20, GREEN, "topright")
-            text(s, money(price), (v.right - 14, y + 16), 20, YELLOW, "topright")
-        s.set_clip(None)
+        empty = "Tap the box or TYPE to search" if not self.net_query else ""
+        self.draw_list(lst, [
+            (c["name"], f"{c['set_name'] or ''}  #{c['number']}", None, None,
+             "owned" if self.store.owned(c["id"]) else "", GREEN, ("net", c["id"]))
+            for c in self.net_results], empty)
+
+    def draw_note_editor(self):
+        s, v = self.surf, KB_VIEW
+        text(s, self.kb.title, (v.x + 12, v.y + 10), 18, TEXT_DIM, max_w=v.w - 24)
+        box = pygame.Rect(v.x + 10, v.y + 44, v.w - 20, 60)
+        pygame.draw.rect(s, WHITE, box, border_radius=10)
+        pygame.draw.rect(s, BLUE, box, 3, border_radius=10)
+        val = self.kb.value or ""
+        r = text(s, val or "Condition, binder page, trade notes…", (box.x + 14, box.centery),
+                 20, BLACK if val else KEY_DARK, "midleft", box.w - 30)
+        if (pygame.time.get_ticks() // 500) % 2:
+            x = r.right + 2 if val else box.x + 14
+            pygame.draw.line(s, BLACK, (x, box.y + 14), (x, box.bottom - 14), 2)
 
     def draw_overlay(self):
-        s, v = self.surf, VIEW
+        s, v = self.surf, self.view()
         if self.busy:
-            box = pygame.Rect(0, 0, 360, 90)
+            box = pygame.Rect(0, 0, 360, 84)
             box.center = v.center
             pygame.draw.rect(s, BLACK, box, border_radius=12)
-            pygame.draw.rect(s, BLUE, box, 3, border_radius=12)
+            pygame.draw.rect(s, LENS, box, 3, border_radius=12)
             dots = "." * (1 + (pygame.time.get_ticks() // 400) % 3)
             text(s, self.busy.rstrip("…") + dots, box.center, 24, TEXT, "center")
         elif self.message:
-            box = pygame.Rect(v.x + 16, v.bottom - 64, v.w - 32, 48)
+            box = pygame.Rect(v.x + 16, v.bottom - 60, v.w - 32, 46)
             pygame.draw.rect(s, BLACK, box, border_radius=10)
-            pygame.draw.rect(s, RED_LIGHT, box, 2, border_radius=10)
+            pygame.draw.rect(s, ORANGE, box, 2, border_radius=10)
             text(s, self.message, box.center, 16, TEXT, "center", box.w - 20)
 
     def draw(self, buttons):
+        self.field_hits = {}
         self.draw_shell()
-        {"home": self.draw_home, "scan": self.draw_scan, "card": self.draw_card,
-         "collection": self.draw_collection}[self.state]()
+        if self.kb:
+            self.draw_kb_panel()
+            if self.state == "card":
+                self.draw_note_editor()
+            elif self.state == "search":
+                self.draw_search()
+            else:
+                self.draw_collection()
+            self.kb.draw(self.surf)
+        else:
+            {"home": self.draw_home, "scan": self.draw_scan, "card": self.draw_card,
+             "collection": self.draw_collection, "search": self.draw_search}[self.state]()
         self.draw_overlay()
         for b in buttons:
             b.draw(self.surf)
         pygame.display.flip()
 
-    # --- main loop -------------------------------------------------------------
+    # --- input -------------------------------------------------------------------
     def handle(self, ev, buttons):
         if ev.type == pygame.QUIT:
             self.quit()
-        if ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE and not IS_PI:
-            self.quit()
+        # PC keyboard: types into the on-screen keyboard, or starts a search
+        if ev.type == pygame.KEYDOWN and not IS_PI:
+            if self.kb:
+                if ev.key == pygame.K_BACKSPACE:
+                    self.kb.press("DEL")
+                elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                    self.kb.press("DONE")
+                elif ev.key == pygame.K_ESCAPE:
+                    self.close_kb()
+                return
+            if ev.key == pygame.K_ESCAPE:
+                self.quit()
+        if ev.type == pygame.TEXTINPUT and not IS_PI:
+            if not self.kb and self.state in ("collection", "search"):
+                self.open_kb("collection" if self.state == "collection" else "net")
+            if self.kb:
+                self.kb.type(ev.text)
+            return
         # On the Pi, only trust our evdev touch events (SDL may also send its own)
         if IS_PI and ev.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP,
                                  pygame.MOUSEMOTION) and not getattr(ev, "touch", False):
             return
-        if ev.type == pygame.MOUSEWHEEL and self.state == "collection":
+        scrollable = self.state in ("collection", "search")
+        if ev.type == pygame.MOUSEWHEEL and scrollable:
             self.scroll -= ev.y * 40
         if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+            if self.kb and KB_RECT.collidepoint(ev.pos):
+                self.kb.pressed = self.kb.key_at(ev.pos)
+                return
             self.drag_from = (ev.pos, self.scroll, False)
             for b in buttons:
                 b.pressed = b.rect.collidepoint(ev.pos)
-        elif ev.type == pygame.MOUSEMOTION and self.drag_from and self.state == "collection":
+        elif ev.type == pygame.MOUSEMOTION and self.drag_from and scrollable:
             (x0, y0), s0, _ = self.drag_from
             dy = ev.pos[1] - y0
             if abs(dy) > 8:
                 self.drag_from = ((x0, y0), s0, True)
                 self.scroll = s0 - dy
         elif ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
-            dragged = self.drag_from[2] if self.drag_from else False
-            self.drag_from = None
-            for b in buttons:
-                hit = b.pressed and b.rect.collidepoint(ev.pos)
-                b.pressed = False
-                if hit and not self.busy:
-                    if b.label not in ("DELETE", "SURE?"):
-                        self.confirm_delete = False
-                    b.action()
-                    return
-            if self.state == "collection" and not dragged and not self.busy:
-                for rect, card_id in getattr(self, "row_hits", []):
-                    if rect.collidepoint(ev.pos) and VIEW.collidepoint(ev.pos):
-                        self.run_job("Loading…", self.job_open_card, card_id)
-                        break
-            elif self.message and VIEW.collidepoint(ev.pos):
-                self.message = ""
+            self.on_tap(ev.pos, buttons)
 
+    def on_tap(self, pos, buttons):
+        dragged = self.drag_from[2] if self.drag_from else False
+        self.drag_from = None
+        if self.kb:
+            pressed, self.kb.pressed = self.kb.pressed, None
+            if KB_RECT.collidepoint(pos):
+                if pressed and pressed == self.kb.key_at(pos):
+                    self.kb.press(pressed)
+                return
+        for b in buttons:
+            hit = b.pressed and b.rect.collidepoint(pos)
+            b.pressed = False
+            if hit and not self.busy:
+                if b.label not in ("DELETE", "SURE?"):
+                    self.confirm_delete = False
+                b.action()
+                return
+        if self.busy or dragged:
+            return
+        for key, rect in self.field_hits.items():
+            if rect.collidepoint(pos):
+                if key.endswith(":clear"):
+                    if key.startswith("collection"):
+                        self.query = ""
+                    else:
+                        self.net_query, self.net_results, self.net_note = "", [], ""
+                    if self.kb:
+                        self.kb.value = ""
+                elif not self.kb:
+                    self.open_kb(key)
+                return
+        for rect, (kind, card_id) in self.list_hits:
+            if rect.collidepoint(pos) and self.view().collidepoint(pos):
+                self.close_kb()
+                self.run_job("Loading…", self.job_open_card, card_id)
+                return
+        if self.message and self.view().collidepoint(pos):
+            self.message = ""
+
+    # --- main loop -------------------------------------------------------------
     def run(self):
         buttons = self.buttons()
         state_key = None
         last_draw = 0.0
-        # `kill -USR1 <pid>` saves what's on screen to data/screenshot.png (remote debugging)
+        # `systemctl kill -s USR1 pokedex` saves the screen to data/screenshot.png
         self.want_shot = False
         if hasattr(signal, "SIGUSR1"):
             signal.signal(signal.SIGUSR1, lambda *_: setattr(self, "want_shot", True))
         try:
             while True:
-                key = (self.state, self.confirm_delete)
+                key = (self.state, self.confirm_delete, bool(self.kb), bool(self.card_qty))
                 if key != state_key:  # rebuild the button column when the screen changes
                     buttons, state_key = self.buttons(), key
                 events = pygame.event.get()
@@ -561,10 +927,11 @@ class App:
                 self.poll_results()
                 if self.state == "scan":
                     self.update_preview()
-                # Redraw only when something can have changed: keeps the Pi Zero cool
+                # Redraw only when something can have changed (keeps the Pi Zero cool);
+                # twice a second keeps the text caret blinking.
                 now = time.time()
                 if events or had_result or self.busy or self.state == "scan" \
-                        or self.want_shot or now - last_draw > 1.0:
+                        or self.want_shot or now - last_draw > (0.5 if self.kb else 1.0):
                     self.draw(buttons)
                     last_draw = now
                     if self.want_shot:

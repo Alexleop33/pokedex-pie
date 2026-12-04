@@ -58,6 +58,12 @@ class Store:
     def get_card(self, card_id):
         return self.db.execute("SELECT * FROM cards WHERE id=?", (card_id,)).fetchone()
 
+    def search_local(self, query, limit=60):
+        """Cached catalogue cards whose name contains query (offline search)."""
+        return self.db.execute(
+            "SELECT * FROM cards WHERE name LIKE ? ORDER BY name LIMIT ?",
+            (f"%{query}%", limit)).fetchall()
+
     def find_local(self, name, number=None):
         q, args = "SELECT * FROM cards WHERE name=? COLLATE NOCASE", [name]
         if number:

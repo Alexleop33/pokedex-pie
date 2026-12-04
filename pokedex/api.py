@@ -164,6 +164,30 @@ def prices_for(store, card_id, max_age=config.PRICE_MAX_AGE_S):
     return card["prices"], time.time(), False
 
 
+def search_online(query, limit=60):
+    """Free-text card lookup for the UI's online search.
+
+    Returns light results [{id, name, number, set_name, image}], newest first.
+    Prices come later, when a result is opened (get_card), so this is one request.
+    """
+    query = query.strip()
+    if not query:
+        return []
+    briefs = [b for b in _get("/cards", name=query) if _is_physical(b)]
+    try:
+        set_names = {s["id"]: s.get("name") for s in _sets()}
+    except Offline:
+        set_names = {}
+    out = []
+    for b in reversed(briefs):  # TCGdex lists oldest first
+        set_id = b["id"].rsplit("-", 1)[0]
+        out.append({"id": b["id"], "name": b.get("name", "?"), "number": _num(b.get("localId")),
+                    "set_name": set_names.get(set_id, set_id), "image": b.get("image")})
+        if len(out) >= limit:
+            break
+    return out
+
+
 def list_set(set_id):
     """All cards (normalised briefs) in a set, for the hash index."""
     s = _get(f"/sets/{set_id}")
