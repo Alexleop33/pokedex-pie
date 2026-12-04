@@ -104,7 +104,10 @@ class Button:
         pygame.draw.rect(surf, self.dark, self.rect.move(0, 5), border_radius=16)
         pygame.draw.rect(surf, self.color, r, border_radius=16)
         pygame.draw.rect(surf, BLACK, r, 3, border_radius=16)
-        text(surf, self.label, r.center, 24, WHITE, "center")
+        size = 24
+        while size > 14 and font(size).size(self.label)[0] > self.rect.w - 24:
+            size -= 2  # fonts differ between Windows and the Pi: shrink to fit
+        text(surf, self.label, r.center, size, WHITE, "center")
 
 
 class App:
