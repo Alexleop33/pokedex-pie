@@ -1,0 +1,17 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Deploy to Pi (push, pull, restart UI)",
+      "type": "shell",
+      "command": "powershell -ExecutionPolicy Bypass -File scripts/deploy.ps1",
+      "problemMatcher": []
+    },
+    {
+      "label": "Pi: show UI logs",
+      "type": "shell",
+      "command": "ssh pokedex journalctl -u pokedex -n 50 -f",
+      "problemMatcher": []
+    }
+  ]
+}

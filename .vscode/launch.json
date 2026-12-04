@@ -1,0 +1,32 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Pokédex UI (800x480 window)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pokedex.gui",
+      "cwd": "${workspaceFolder}",
+      "justMyCode": true
+    },
+    {
+      "name": "Pokédex UI with a test photo as the camera",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pokedex.gui",
+      "args": ["--image", "${input:photo}"],
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "Tests",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": ["-q", "tests"],
+      "cwd": "${workspaceFolder}"
+    }
+  ],
+  "inputs": [
+    { "id": "photo", "type": "promptString", "description": "Path to a card photo" }
+  ]
+}

@@ -1,0 +1,25 @@
+[Unit]
+Description=Pokedex UI (full screen on HDMI)
+After=systemd-user-sessions.service network-online.target sound.target
+Wants=network-online.target
+# Take over tty1 so the login prompt doesn't fight us for the screen
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+
+[Service]
+User=alex
+Group=alex
+SupplementaryGroups=video render input audio tty
+WorkingDirectory=/home/alex/Pokedex
+Environment=SDL_VIDEODRIVER=kmsdrm
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/alex/Pokedex/.venv/bin/python -m pokedex.gui
+Restart=always
+RestartSec=2
+TTYPath=/dev/tty1
+StandardInput=tty-force
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

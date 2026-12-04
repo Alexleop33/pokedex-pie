@@ -1,0 +1,7 @@
+pygame>=2.5
+opencv-python>=4.8
+numpy
+pillow
+requests
+imagehash
+pytest

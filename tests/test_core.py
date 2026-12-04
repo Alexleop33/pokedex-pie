@@ -12,12 +12,15 @@ def test_parse_number():
     assert ocr.parse_number("TG05/TG30") == ("TG5", "TG30")
     assert ocr.parse_number("2O1/198") == ("201", "198")  # O misread as 0
     assert ocr.parse_number("no number") == (None, None)
+    assert ocr.parse_number("CETS025/165") == ("25", "165")   # glued junk
+    assert ocr.parse_number("CEEE025/1650") == ("25", "165")  # trailing junk digit
 
 
 def test_clean_name():
     assert ocr.clean_name("Basic Pikachu 60 HP") == "Pikachu"
     assert ocr.clean_name("STAGE 2  Charizard ex 330HP") == "Charizard ex"
     assert ocr.clean_name("  Mr. Mime  ") == "Mr. Mime"
+    assert ocr.clean_name("a= Pikachu") == "Pikachu"
 
 
 def test_find_and_warp_card():

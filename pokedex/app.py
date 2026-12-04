@@ -57,6 +57,9 @@ def cmd_scan(args):
     screens = (display.open_display("plain", config.PLAIN, invert=args.invert),
                display.open_display("touch", config.TOUCH, invert=args.invert))
     cam = camera.open_camera(args.image)
+    if cam is None:
+        print("No camera available. Try --image card.jpg, or the UI: python -m pokedex.gui")
+        return
     plain = screens[0]
     plain.show(ui.status(plain.width, plain.height, "Show me a card!"))
 
