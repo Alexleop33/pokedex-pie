@@ -1,13 +1,13 @@
-﻿# PokÃ©dex
+# Pokédex
 
-A handheld, 3D-printed PokÃ©dex. It runs on a Raspberry Pi Zero 2 W, scans
-PokÃ©mon TCG cards with Camera Module 3, shows the card info on two ST7796
+A handheld, 3D-printed Pokédex. It runs on a Raspberry Pi Zero 2 W, scans
+Pokémon TCG cards with Camera Module 3, shows the card info on two ST7796
 screens, announces new cards through a speaker, and keeps your collection on
 the device. It runs standalone, with no PC needed.
 
 ## How a scan works
 
-1. **Find the card.** OpenCV finds the card outline and flattens it to 630Ã—880 (`pokedex/card.py`).
+1. **Find the card.** OpenCV finds the card outline and flattens it to 630×880 (`pokedex/card.py`).
 2. **Read the text with OCR.** Tesseract reads the name strip and the collector number, such as `025/165` (`pokedex/ocr.py`).
 3. **Look it up.** The app searches [TCGdex](https://tcgdex.dev), which is free and needs no API key, by name, then by number and set size. When there are several candidates, it ranks them by name similarity and image hash (`pokedex/api.py`, `pokedex/identify.py`).
 4. **Fall back to image hashes.** If OCR fails, the app compares 256-bit pHash and dHash values against cards it has seen or indexed before (`pokedex/hashmatch.py`).
@@ -41,10 +41,10 @@ When a screen is missing, the app writes `data/screen_plain.png` and
 
 | Part | Pins |
 |---|---|
-| Plain screen (480Ã—320) | CS CE0/GPIO8, DC 25, RST 24, BL 12 |
-| Touch screen (320Ã—480) | CS CE1/GPIO7, DC 23, RST 27, BL 13 |
-| FT6336U touch | IÂ²C SDA 2 / SCL 3, INT 17, RST 4 |
-| MCP23017 buttons/LEDs | IÂ²C 0x20, INTA 22 |
+| Plain screen (480×320) | CS CE0/GPIO8, DC 25, RST 24, BL 12 |
+| Touch screen (320×480) | CS CE1/GPIO7, DC 23, RST 27, BL 13 |
+| FT6336U touch | I²C SDA 2 / SCL 3, INT 17, RST 4 |
+| MCP23017 buttons/LEDs | I²C 0x20, INTA 22 |
 | MAX98357A amp | BCLK 18, LRC 19, DIN 21 |
 
 ## Tests
