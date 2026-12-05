@@ -18,10 +18,13 @@ class PiCamera:
         self.controls = controls
         self.cam = Picamera2()
         # picamera2 "RGB888" is BGR byte order, which is what OpenCV wants
+        # Cap exposure at 1/40 s so a hand-held card doesn't smear; gain makes up the light.
+        fast = {"FrameDurationLimits": (10000, 25000)}
         self.preview_cfg = self.cam.create_preview_configuration(
-            main={"size": self.PREVIEW_SIZE, "format": "RGB888"}, buffer_count=3)
+            main={"size": self.PREVIEW_SIZE, "format": "RGB888"}, buffer_count=3, controls=fast)
         self.still_cfg = self.cam.create_still_configuration(
-            main={"size": config.CAPTURE_SIZE, "format": "RGB888"}, buffer_count=1)
+            main={"size": config.CAPTURE_SIZE, "format": "RGB888"}, buffer_count=1,
+            controls=fast)
         self.cam.configure(self.preview_cfg)
         self.cam.start()
         self._continuous_af()
