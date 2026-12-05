@@ -11,7 +11,7 @@ import requests
 
 from . import config
 
-CACHE = config.DATA_DIR / "pokemon_names.json"
+CACHE = config.DATA_DIR / "pokemon_species.json"   # in National Dex order
 URL = "https://pokeapi.co/api/v2/pokemon-species?limit=2000"
 _names = None
 
@@ -23,7 +23,8 @@ _FIX = {"mr-mime": "Mr. Mime", "mime-jr": "Mime Jr.", "mr-rime": "Mr. Rime",
         "nidoran-m": "Nidoran", "flabebe": "Flabébé"}
 
 
-def all_names():
+def species():
+    """All species names in National Dex order (index 0 = No. 0001)."""
     global _names
     if _names is None:
         try:
@@ -32,13 +33,30 @@ def all_names():
             try:
                 r = requests.get(URL, timeout=config.API_TIMEOUT_S)
                 r.raise_for_status()
-                slugs = [x["name"] for x in r.json()["results"]]
-                _names = sorted({_FIX.get(n, n.replace("-", " ").title()) for n in slugs})
+                rows = r.json()["results"]
+                num = lambda x: int(x["url"].rstrip("/").rsplit("/", 1)[1])
+                rows.sort(key=num)
+                _names = [_FIX.get(x["name"], x["name"].replace("-", " ").title()) for x in rows]
                 CACHE.parent.mkdir(parents=True, exist_ok=True)
                 CACHE.write_text(json.dumps(_names), encoding="utf-8")
             except Exception:
-                _names = []
+                return []  # try again next time rather than caching the failure
     return _names
+
+
+def all_names():
+    return species()
+
+
+def by_dex_number(text):
+    """'NO. 0831 Sheep Pokémon' under the art -> 'Wooloo'. None if not found."""
+    sp = species()
+    for m in re.finditer(r"N[O0o]\s*[.,:]?\s*([0-9OoIl]{3,4})", text):
+        digits = m.group(1).translate(str.maketrans("OoIl", "0011"))
+        n = int(digits)
+        if 1 <= n <= len(sp):
+            return sp[n - 1]
+    return None
 
 
 def _key(s):

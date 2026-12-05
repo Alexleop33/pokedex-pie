@@ -28,6 +28,12 @@ def _pick(cands, ocr_res):
     return exact or cands
 
 
+def squash_hit(phrase, text):
+    sq = lambda t: re.sub(r"[^a-z]", "", t.lower())
+    p = sq(phrase)
+    return len(p) >= 4 and p in sq(text)
+
+
 def rank_by_text(cands, text, number=None):
     """Sort candidates by how many of their attack/ability names appear in the text."""
     squash = lambda t: re.sub(r"[^a-z]", "", t.lower())
@@ -53,6 +59,21 @@ def _known_name(raw):
     return None
 
 
+def _mismatch_note(card, number, total):
+    """Explain when the read collector number isn't the one on the matched card
+    (usually a new promo or set the card database doesn't have yet)."""
+    if not number:
+        return ""
+    same_num = card.get("number", "").lstrip("0") == number.lstrip("0")
+    printed = str((card.get("set") or {}).get("printedTotal") or "")
+    same_total = not total or not printed or printed == total.lstrip("0")
+    if same_num and same_total:
+        return ""
+    read = f"{number}/{total}" if total else number
+    return (f"Closest match. Your card reads {read}, which isn't in the card "
+            f"database yet. Same Pokémon and attacks, different printing.")
+
+
 def identify(store, card_bgr):
     """Name + collector number are the key.
 
@@ -69,6 +90,7 @@ def identify(store, card_bgr):
         full = ocr.read_anywhere(card_bgr)
         img = cv2.rotate(card_bgr, cv2.ROTATE_180) if full["flipped"] else card_bgr
         name, number, total = full["name"], full["number"], full["set_total"]
+        name_sure = full["name_source"] == "text"
         res.ocr = dict(full_text=" ".join(full["text"].split())[:400],
                        full_name=name, flipped=full["flipped"], raw_name="", raw_number="")
         if not number:
@@ -78,7 +100,7 @@ def identify(store, card_bgr):
                 cleaned, res.ocr["raw_name"] = ocr.read_name(im)
                 name = _known_name(cleaned)
                 if name:
-                    img = im
+                    img, name_sure = im, True
                     break
         res.ocr.update(name=name, number=number, set_total=total)
         if name or number:
@@ -97,6 +119,12 @@ def identify(store, card_bgr):
                     return res
             if cands:
                 cands = rank_by_text(_pick(cands, res.ocr), full["text"], number)
+                # Without a clearly read name, a number (or Dex number) alone can point
+                # at a different Pokémon: only accept it if its attacks are on the card.
+                if not name_sure and full["card_words"] >= 3 and not any(squash_hit(a, full["text"]) for a in cands[0].get("attacks", [])):
+                    res.note = "Couldn't read the name clearly"
+                    cands = []
+            if cands:
                 top = [c for c in cands if c["_text_score"] == cands[0]["_text_score"]]
                 if len(top) > 1:
                     top = hashmatch.rank_candidates(img, top)
@@ -104,6 +132,7 @@ def identify(store, card_bgr):
                 else:
                     res.method = "ocr"
                 res.card = top[0]
+                res.note = _mismatch_note(res.card, number, total)
                 return res
 
     # Fallback 2: compare against hashes of cards seen/indexed before

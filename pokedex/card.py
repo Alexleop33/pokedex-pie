@@ -43,6 +43,14 @@ def _card_shaped(q):
     return abs(r - CARD_RATIO) < 0.12
 
 
+def _hugs_border(q, shape, frac=0.015):
+    """A 'card' with 2+ corners on the frame edge is background, not a card."""
+    h, w = shape[:2]
+    mx, my = w * frac, h * frac
+    near = sum(1 for x, y in q if x < mx or y < my or x > w - mx or y > h - my)
+    return near >= 2
+
+
 def _edge_maps(gray):
     """A few edge images, from strict to loose, for dim or low-contrast scenes."""
     g = cv2.GaussianBlur(gray, (5, 5), 0)
@@ -62,14 +70,14 @@ def find_card(frame_bgr, min_area_frac=0.08):
     max_area = 0.95 * gray.shape[0] * gray.shape[1]
     for edges in _edge_maps(gray):
         contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-        for c in sorted(contours, key=cv2.contourArea, reverse=True)[:8]:
+        for c in sorted(contours, key=lambda c: cv2.contourArea(cv2.convexHull(c)), reverse=True)[:30]:
             area = cv2.contourArea(cv2.convexHull(c))
             if area < min_area:
                 break
             if area > max_area:
                 continue
             q = _quad_from_contour(c)
-            if q is not None and _card_shaped(q):
+            if q is not None and _card_shaped(q) and not _hugs_border(q, gray.shape):
                 return q
     return None
 

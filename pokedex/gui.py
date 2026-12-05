@@ -338,17 +338,20 @@ class App:
         if hashmatch.available():
             store.save_hash(c["id"], *hashmatch.hash_image(card_bgr))
         speech.announce_card(c, api.headline_price(c.get("prices")), is_new)
+        self.save_debug(frame, card_bgr, how, res, prefix="last")
+        c = dict(c, _note=res.note or "")
         return ("card", c, is_new, self._card_image_path(c, scan_path))
 
     @staticmethod
-    def save_debug(frame, card_bgr, how, res):
-        """Keep the last failed scan so it can be inspected (data/debug/)."""
+    def save_debug(frame, card_bgr, how, res, prefix="fail"):
+        """Keep the last failed (and last successful) scan for inspection (data/debug/)."""
         try:
             d = config.DATA_DIR / "debug"
             d.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(d / "fail_frame.jpg"), frame)
-            cv2.imwrite(str(d / "fail_card.jpg"), card_bgr)
-            (d / "fail_info.txt").write_text(f"crop={how}\nocr={res.ocr}\nnote={res.note}\n")
+            cv2.imwrite(str(d / f"{prefix}_frame.jpg"), frame)
+            cv2.imwrite(str(d / f"{prefix}_card.jpg"), card_bgr)
+            card = (res.card or {}).get("id")
+            (d / f"{prefix}_info.txt").write_text(f"card={card} method={res.method}\ncrop={how}\nocr={res.ocr}\nnote={res.note}\n")
         except Exception:
             pass
 
@@ -430,6 +433,7 @@ class App:
         self.back_to = self.state if self.state in ("collection", "search") else "home"
         self.confirm_delete = False
         self.goto("card")
+        self.message = self.card.pop("_note", "") or ""
         self.invalidate()
 
     # --- navigation ------------------------------------------------------------

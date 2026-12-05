@@ -124,23 +124,42 @@ def read_card(card_bgr):
                 raw_name=raw_name, raw_number=raw_number)
 
 
+# Words printed on almost every card. Counting them tells which way up the card is.
+CARD_WORDS = {"basic", "stage", "weakness", "resistance", "retreat", "pokemon", "pokémon",
+              "evolves", "from", "your", "opponent", "opponents", "the", "this", "you", "may",
+              "damage", "attack", "card", "cards", "play", "energy", "coin", "flip", "heads",
+              "tails", "illus", "nintendo", "creatures", "game", "freak", "bench", "active",
+              "turn", "discard", "hand", "deck", "each", "during", "next", "does", "more",
+              "trainer", "item", "supporter", "ability", "rule", "ex", "it", "its", "and", "of"}
+
+
+def _card_word_score(text):
+    words = re.findall(r"[a-zé']+", text.lower())
+    return sum(1 for w in words if w in CARD_WORDS)
+
+
 def read_anywhere(card_bgr):
-    """Fallback when the fixed boxes miss: OCR the whole card, both ways up, and
-    look for a Pokémon name and a collector number anywhere in the text."""
+    """Fallback when the fixed boxes miss: OCR the whole card, work out which way
+    up it is from ordinary card words, then look for a Pokémon name and a
+    collector number anywhere in the text."""
     from . import names
-    best = dict(name=None, number=None, set_total=None, text="", score=0.0, flipped=False)
+    reads = []
     for flipped in (False, True):
         img = cv2.rotate(card_bgr, cv2.ROTATE_180) if flipped else card_bgr
-        for mode in ("otsu", "adaptive"):
-            text = _tesseract(_prep(img, 1.0, mode), psm=11)
-            name, score = names.find_in_text(text)
-            number, total = parse_number(text)
-            score += 0.5 if number else 0.0
-            if score > best["score"]:
-                best = dict(name=name, number=number, set_total=total, text=text,
-                            score=score, flipped=flipped)
-            if score >= 1.0:
-                break
-        if best["score"] >= 1.0:
-            break
-    return best
+        text = _tesseract(_prep(img, 1.0, "otsu"), psm=11)
+        reads.append((_card_word_score(text), flipped, img, text))
+    reads.sort(key=lambda r: -r[0])
+    words, flipped, img, text = reads[0]
+    name, score = names.find_in_text(text)
+    number, total = parse_number(text)
+    if not name:  # second chance on the right-way-up card with another threshold
+        text2 = _tesseract(_prep(img, 1.0, "adaptive"), psm=11)
+        name, score = names.find_in_text(text2)
+        number, total = (number, total) if number else parse_number(text2)
+        text = text + "\n" + text2
+    source = "text" if name else None
+    if not name:  # foil names can be unreadable; the Dex number under the art often isn't
+        name = names.by_dex_number(text)
+        source = "dex" if name else None
+    return dict(name=name, number=number, set_total=total, text=text, score=score,
+                flipped=flipped, card_words=words, name_source=source)
