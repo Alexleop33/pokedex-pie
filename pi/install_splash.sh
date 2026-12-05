@@ -14,5 +14,8 @@ grep -q '^disable_splash=1' /boot/firmware/config.txt || echo 'disable_splash=1'
 for opt in quiet splash logo.nologo vt.global_cursor_default=0 loglevel=3; do
   grep -qw "$opt" /boot/firmware/cmdline.txt || sed -i "1s/\$/ $opt/" /boot/firmware/cmdline.txt
 done
-plymouth-set-default-theme -R pokedex   # rebuilds the initramfs (a few minutes on a Zero)
+plymouth-set-default-theme pokedex
+# Rebuild the boot image for every installed kernel (the Zero 2 W boots the v8 one).
+# Takes a few minutes on a Zero.
+update-initramfs -u -k all
 echo "Splash installed. Reboot to see it."
