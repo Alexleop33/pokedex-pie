@@ -184,6 +184,68 @@ class TesseractReader:
         return out
 
 
+def _model_path(kind):
+    """Path of a PaddleOCR model ('rec' or 'det') shipped in the rapidocr_onnxruntime package.
+
+    Located with find_spec, not imported: the package's __init__ pulls in PyYAML and the
+    rest of its pipeline, none of which we use."""
+    import glob
+    import importlib.util
+    spec = importlib.util.find_spec("rapidocr_onnxruntime")
+    if spec is None or not spec.origin:
+        raise RuntimeError("rapidocr_onnxruntime not installed")
+    models = os.path.join(os.path.dirname(spec.origin), "models")
+    paths = sorted(glob.glob(os.path.join(models, f"*_{kind}_*.onnx")))
+    if not paths:
+        raise RuntimeError(f"no PaddleOCR {kind} model found")
+    return paths[-1]
+
+
+def _ort_session(path):
+    import onnxruntime as ort
+    opt = ort.SessionOptions()
+    opt.enable_cpu_mem_arena = False
+    opt.intra_op_num_threads = config.OCR_THREADS
+    opt.log_severity_level = 3
+    return ort.InferenceSession(path, sess_options=opt, providers=["CPUExecutionProvider"])
+
+
+class TextLineFinder:
+    """PaddleOCR's text detector (DB model, ~2.4 MB): finds text lines in a small strip.
+
+    Used on the bottom of the card, where the collector number moves around between eras
+    and a fixed box often cuts it. Same idea as Live Text: find the lines, then read each."""
+    MEAN = np.array([0.485, 0.456, 0.406], "float32")
+    STD = np.array([0.229, 0.224, 0.225], "float32")
+
+    def __init__(self):
+        self.sess = _ort_session(_model_path("det"))
+        self.input = self.sess.get_inputs()[0].name
+
+    def lines(self, img, max_side=640, thresh=0.3):
+        """Crops of each text line in img, left to right."""
+        h, w = img.shape[:2]
+        k = min(1.0, max_side / max(h, w))
+        nh, nw = max(32, int(round(h * k / 32)) * 32), max(32, int(round(w * k / 32)) * 32)
+        x = cv2.resize(img, (nw, nh)).astype("float32")[:, :, ::-1] / 255.0
+        x = ((x - self.MEAN) / self.STD).transpose(2, 0, 1)[None]
+        prob = self.sess.run(None, {self.input: x})[0][0, 0]
+        mask = cv2.dilate((prob > thresh).astype("uint8"), np.ones((3, 3), "uint8"))
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        sx, sy = w / nw, h / nh
+        out = []
+        for c in cnts:
+            bx, by, bw, bh = cv2.boundingRect(c)
+            if bw * bh < 12 or bh < 3:
+                continue
+            pad = 0.6 * bh  # DB maps shrink the text; grow the box back out
+            x0, y0 = int(max(0, (bx - pad) * sx)), int(max(0, (by - pad) * sy))
+            x1, y1 = int(min(w, (bx + bw + pad) * sx)), int(min(h, (by + bh + pad) * sy))
+            if x1 - x0 > 4 and y1 - y0 > 4:
+                out.append((x0, img[y0:y1, x0:x1]))
+        return [im for _, im in sorted(out, key=lambda t: t[0])]
+
+
 class PaddleReader:
     """PaddleOCR's text-line recogniser (PP-OCR rec model) on onnxruntime.
 
@@ -196,19 +258,7 @@ class PaddleReader:
     HEIGHT = 48
 
     def __init__(self):
-        import glob
-        import onnxruntime as ort
-        import rapidocr_onnxruntime
-        models = os.path.join(os.path.dirname(rapidocr_onnxruntime.__file__), "models")
-        paths = sorted(glob.glob(os.path.join(models, "*rec*.onnx")))
-        if not paths:
-            raise RuntimeError("no PaddleOCR recognition model found")
-        opt = ort.SessionOptions()
-        opt.enable_cpu_mem_arena = False
-        opt.intra_op_num_threads = config.OCR_THREADS
-        opt.log_severity_level = 3
-        self.sess = ort.InferenceSession(paths[-1], sess_options=opt,
-                                         providers=["CPUExecutionProvider"])
+        self.sess = _ort_session(_model_path("rec"))
         meta = self.sess.get_modelmeta().custom_metadata_map
         self.chars = ["<blank>"] + meta["character"].splitlines() + [" "]
         self.input = self.sess.get_inputs()[0].name
@@ -241,6 +291,19 @@ class PaddleReader:
 
 
 _reader = None
+_finder = False  # False = not tried yet, None = unavailable
+
+
+def line_finder():
+    """The text-line detector, created once (None if the model isn't installed)."""
+    global _finder
+    if _finder is False:
+        try:
+            _finder = TextLineFinder()
+        except Exception as e:
+            print(f"[ocr] text-line detector unavailable ({e})")
+            _finder = None
+    return _finder
 
 
 def field_reader():
@@ -266,6 +329,29 @@ def _crops(card_bgr):
 _KEY = lambda t: re.sub(r"[^a-z]", "", (t or "").lower())  # noqa: E731
 
 
+GOOD_READ = 7  # a 4+ letter name plus an HP value: clearly the right way up
+
+
+def _read_quality(texts):
+    return len(_KEY(texts["name"])) + 3 * bool(re.search(r"\d{2,3}", texts["hp"]))
+
+
+def _number_from_lines(card_bgr, reader):
+    """Find the text lines along the bottom of the card and read the collector number."""
+    finder = line_finder()
+    if finder is None:
+        return None, None
+    lines = finder.lines(cardmod.crop(card_bgr, config.NUMBER_STRIP))
+    if not lines:
+        return None, None
+    texts = reader.read([("line", im) for im in lines[:8]])
+    for t in texts + [" ".join(texts)]:
+        number, total = parse_number(t)
+        if number:
+            return number, total
+    return None, None
+
+
 def read_fields(card_bgr, reader=None, full_text=True):
     """Read the fixed regions, trying both ways up and keeping the better read.
 
@@ -276,15 +362,19 @@ def read_fields(card_bgr, reader=None, full_text=True):
     if reader is None:
         return None, card_bgr
     best = None
-    for flipped in (False, True):
+    for flipped in (False, True):  # upright first; only flip when that read looks weak
         img = cv2.rotate(card_bgr, cv2.ROTATE_180) if flipped else card_bgr
         texts = dict(zip(config.FIELD_BOXES, reader.read(_crops(img))))
-        quality = len(_KEY(texts["name"])) + 3 * bool(re.search(r"\d{2,3}", texts["hp"]))
+        quality = _read_quality(texts)
         if best is None or quality > best[0]:
             best = (quality, flipped, img, texts)
+        if quality >= GOOD_READ:
+            break
     _, flipped, img, t = best
     hp = re.findall(r"(\d{2,3})", t["hp"].replace("O", "0"))
     number, total = parse_number(t["numL"] + " " + t["numR"])
+    if not number and isinstance(reader, PaddleReader):
+        number, total = _number_from_lines(img, reader)
     text = ""
     if full_text and available():
         text = _tesseract(_prep(img, 1.0, "otsu"), psm=11)

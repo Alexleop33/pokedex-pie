@@ -14,7 +14,7 @@ PRICE_MAX_AGE_S = 24 * 3600  # re-fetch prices older than this when online
 
 # --- Camera / card geometry ---------------------------------------------------
 CAPTURE_SIZE = (2304, 1296)   # Camera Module 3 binned mode, fast + sharp enough
-CAMERA_ROTATE_180 = True       # camera is mounted upside down
+CAMERA_ROTATE_180 = False      # True if the camera is mounted upside down (preview looked flipped with True on the test rig)
 PREVIEW_FRAME_US = 40000       # live preview at 25 fps (lower = more power)
 COLOR_FIX_STRENGTH = 0.8     # 0 = off, 1 = full grey-world white balance
 AUTO_CAPTURE = True           # snap automatically once a card is held steady
@@ -36,6 +36,8 @@ FIELD_BOXES = {
     "numL": (0.02, 0.925, 0.45, 0.985),    # collector number, Scarlet & Violet and later
     "numR": (0.55, 0.925, 0.98, 0.985),    # collector number, older sets
 }
+# Bottom strip searched with the text-line detector when the number boxes miss.
+NUMBER_STRIP = (0.0, 0.88, 1.0, 1.0)
 
 # --- Multi-check scanner ------------------------------------------------------
 # Local index of every card (name, number, set total, HP, attacks, image hashes).
