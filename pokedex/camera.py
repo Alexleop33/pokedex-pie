@@ -69,8 +69,12 @@ class PiCamera:
         # picamera2 "RGB888" is BGR byte order, which is what OpenCV wants
         # Cap exposure at 1/40 s so a hand-held card doesn't smear; gain makes up the light.
         fast = {"FrameDurationLimits": (10000, 25000)}
+        # The preview only needs ~25 fps (the UI draws ~12). Pinning the sensor there
+        # instead of letting it free-run cuts CPU/ISP load and current draw, which
+        # matters on a Pi Zero sharing its supply with the screen.
+        calm = {"FrameDurationLimits": (config.PREVIEW_FRAME_US, config.PREVIEW_FRAME_US)}
         self.preview_cfg = self.cam.create_preview_configuration(
-            main={"size": self.PREVIEW_SIZE, "format": "RGB888"}, buffer_count=3, controls=fast)
+            main={"size": self.PREVIEW_SIZE, "format": "RGB888"}, buffer_count=2, controls=calm)
         self.still_cfg = self.cam.create_still_configuration(
             main={"size": config.CAPTURE_SIZE, "format": "RGB888"}, buffer_count=1,
             controls=fast)
