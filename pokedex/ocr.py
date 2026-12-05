@@ -114,3 +114,25 @@ def read_card(card_bgr):
             break
     return dict(name=clean_name(raw_name), number=number, set_total=total,
                 raw_name=raw_name, raw_number=raw_number)
+
+
+def read_anywhere(card_bgr):
+    """Fallback when the fixed boxes miss: OCR the whole card, both ways up, and
+    look for a Pokémon name and a collector number anywhere in the text."""
+    from . import names
+    best = dict(name=None, number=None, set_total=None, text="", score=0.0, flipped=False)
+    for flipped in (False, True):
+        img = cv2.rotate(card_bgr, cv2.ROTATE_180) if flipped else card_bgr
+        for mode in ("otsu", "adaptive"):
+            text = _tesseract(_prep(img, 1.5, mode), psm=11)
+            name, score = names.find_in_text(text)
+            number, total = parse_number(text)
+            score += 0.5 if number else 0.0
+            if score > best["score"]:
+                best = dict(name=name, number=number, set_total=total, text=text,
+                            score=score, flipped=flipped)
+            if score >= 1.0:
+                break
+        if best["score"] >= 1.0:
+            break
+    return best

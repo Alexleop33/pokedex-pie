@@ -49,6 +49,8 @@ def normalize(d):
         "rarity": d.get("rarity"),
         "hp": d.get("hp"),
         "types": d.get("types") or [],
+        "attacks": [a.get("name", "") for a in d.get("attacks") or []]
+                   + [a.get("name", "") for a in d.get("abilities") or []],
         "images": {"small": f"{img}/low.jpg", "large": f"{img}/high.jpg"} if img else {},
         "prices": extract_prices(d),
     }

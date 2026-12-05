@@ -1,4 +1,7 @@
 """Card image -> card record. OCR first, image hash as fallback."""
+import re
+
+import cv2
 from dataclasses import dataclass, field
 
 from . import api, hashmatch, ocr
@@ -25,11 +28,30 @@ def _pick(cands, ocr_res):
     return exact or cands
 
 
+def rank_by_text(cands, text, number=None):
+    """Sort candidates by how many of their attack/ability names appear in the text."""
+    squash = lambda t: re.sub(r"[^a-z]", "", t.lower())
+    blob = squash(text)
+    for c in cands:
+        score = sum(2 for a in c.get("attacks", []) if len(squash(a)) >= 4 and squash(a) in blob)
+        if number and c.get("number", "").lstrip("0") == number.lstrip("0"):
+            score += 3
+        c["_text_score"] = score
+    return sorted(cands, key=lambda c: -c["_text_score"])
+
+
 def identify(store, card_bgr):
     res = Result()
     if ocr.available():
         res.ocr = ocr.read_card(card_bgr)
         name, number = res.ocr["name"], res.ocr["number"]
+        if name:  # trust the name box only if it reads as a real Pokémon name
+            from . import names
+            known, score = names.find_in_text(name)
+            if known and score >= 0.84:  # keep suffixes like "ex" when the base name is right
+                name = name if names._key(known) in names._key(name) else known
+            elif names.all_names():
+                name = None
         if name or number:
             try:
                 cands = api.search(name or None, number, res.ocr["set_total"])
@@ -49,7 +71,28 @@ def identify(store, card_bgr):
                 res.card = cands[0]
                 return res
 
-    # Fallback: compare against hashes of cards seen/indexed before
+    # Fallback 1: read the whole card (works when the crop isn't exact or the
+    # card is upside down), then use attack names to pick the exact printing.
+    if ocr.available():
+        full = ocr.read_anywhere(card_bgr)
+        res.ocr["full_text"] = " ".join(full["text"].split())[:400]
+        res.ocr["full_name"], res.ocr["full_number"] = full["name"], full["number"]
+        if full["name"] or full["number"]:
+            try:
+                cands = api.search(full["name"], full["number"], full["set_total"],
+                                   max_details=12)
+            except api.Offline as e:
+                cands, res.note = [], f"offline: {e}"
+            if cands:
+                cands = rank_by_text(cands, full["text"], full["number"])
+                img = cv2.rotate(card_bgr, cv2.ROTATE_180) if full["flipped"] else card_bgr
+                top = [c for c in cands if c.get("_text_score") == cands[0].get("_text_score")]
+                if len(top) > 1:
+                    top = hashmatch.rank_candidates(img, top)
+                res.card, res.method = top[0], "full-ocr"
+                return res
+
+    # Fallback 2: compare against hashes of cards seen/indexed before
     card_id, dist = hashmatch.best_match(store, card_bgr)
     if card_id:
         row = store.get_card(card_id)
