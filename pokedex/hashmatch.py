@@ -75,3 +75,36 @@ def rank_candidates(card_bgr, candidates):
             scored.append((10_000, c))
     scored.sort(key=lambda t: t[0])
     return [c for _, c in scored] + candidates[8:]
+
+
+# --- Picture verification: ORB keypoints + RANSAC -----------------------------------
+# A fingerprint (pHash) says "looks similar"; matching keypoints that all agree on one
+# perspective transform says "this is the same printed card". Used on the last 2-3
+# candidates only, because it needs each candidate's official image.
+_ORB = None
+
+
+def _orb_features(img_bgr):
+    global _ORB
+    if _ORB is None:
+        _ORB = cv2.ORB_create(400)
+    g = cv2.cvtColor(cv2.resize(img_bgr, (245, 342), interpolation=cv2.INTER_AREA),
+                     cv2.COLOR_BGR2GRAY)
+    g = cv2.createCLAHE(2.0, (4, 4)).apply(g)
+    return _ORB.detectAndCompute(g, None)
+
+
+def orb_inliers(scan_bgr, ref_bgr):
+    """How many keypoints of the scan land where the reference image says they should."""
+    import numpy as np
+    kq, dq = _orb_features(scan_bgr)
+    kg, dg = _orb_features(ref_bgr)
+    if dq is None or dg is None or len(dq) < 8 or len(dg) < 8:
+        return 0
+    m = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(dq, dg)
+    if len(m) < 8:
+        return 0
+    src = np.float32([kq[x.queryIdx].pt for x in m])
+    dst = np.float32([kg[x.trainIdx].pt for x in m])
+    _, inl = cv2.findHomography(src, dst, cv2.RANSAC, 6.0)
+    return int(inl.sum()) if inl is not None else 0

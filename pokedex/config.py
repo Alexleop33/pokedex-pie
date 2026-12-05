@@ -29,6 +29,24 @@ NUMBER_BOXES = [
     (0.55, 0.925, 0.98, 0.985),            # older sets: bottom right
 ]
 
+# Fixed regions read on every card after the warp (multi-check scanner)
+FIELD_BOXES = {
+    "name": (0.04, 0.03, 0.75, 0.11),      # name bar (HP cut off on the right)
+    "hp": (0.60, 0.03, 0.97, 0.11),        # "120 HP" + type symbol
+    "numL": (0.02, 0.925, 0.45, 0.985),    # collector number, Scarlet & Violet and later
+    "numR": (0.55, 0.925, 0.98, 0.985),    # collector number, older sets
+}
+
+# --- Multi-check scanner ------------------------------------------------------
+# Local index of every card (name, number, set total, HP, attacks, image hashes).
+# Build it on the PC with:  python -m pokedex.app build-index   (see README)
+INDEX_PATH = DATA_DIR / "card_index.json.gz"
+OCR_ENGINE = "auto"       # "auto" = PaddleOCR (ONNX) if installed, else Tesseract
+OCR_THREADS = 2           # onnxruntime threads (the Pi Zero 2 W has 4 cores)
+SURE_CONFIDENCE = 0.8     # accept without asking at or above this
+ORB_MIN_INLIERS = 15      # picture check: matching points needed to call it certain
+AUTO_SHARP_FRAC = 0.85    # auto-capture waits for a frame this close to the sharpest seen
+
 # --- Hash fallback ------------------------------------------------------------
 HASH_SIZE = 16          # 16x16 = 256-bit pHash and dHash (8x8 collides at ~20k cards)
 HASH_MAX_DISTANCE = 90  # combined pHash+dHash bits; above this = "no match"

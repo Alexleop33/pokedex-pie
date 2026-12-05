@@ -60,3 +60,100 @@ def test_collection_roundtrip(tmp_path):
     assert s.list_collection()[0]["notes"] == "binder"
     s.edit_entry(row["row_id"], qty=0)  # qty 0 deletes
     assert s.list_collection() == []
+
+
+# --- multi-check scanner ------------------------------------------------------------
+from pokedex import cardindex  # noqa: E402
+
+
+def _index():
+    rows = [
+        {"id": "base1-54", "name": "Metapod", "number": "54", "total": 102, "hp": "70",
+         "attacks": ["Stiffen", "Stun Spore"], "dex": 11},
+        {"id": "xy12-4", "name": "Metapod", "number": "4", "total": 108, "hp": "80",
+         "attacks": ["Harden"], "dex": 11},
+        {"id": "base1-45", "name": "Caterpie", "number": "45", "total": 102, "hp": "40",
+         "attacks": ["String Shot"], "dex": 10},
+        {"id": "gym1-73", "name": "Brock's Vulpix", "number": "73", "total": 132, "hp": "50",
+         "attacks": ["Ember"], "dex": 37},
+        {"id": "base1-68", "name": "Vulpix", "number": "68", "total": 102, "hp": "50",
+         "attacks": ["Confuse Ray"], "dex": 37},
+    ]
+    return cardindex.CardIndex(rows)
+
+
+def _fields(**kw):
+    f = dict(name=None, hp=None, number=None, total=None, dex=None, text="")
+    f.update(kw)
+    return f
+
+
+def test_fusion_name_hp_number_pick_the_printing():
+    idx = _index()
+    r = cardindex.rank(idx.text_scores(_fields(name="Metapod", hp="70", number="54",
+                                               total="102")))
+    assert idx.rows[r[0][0]]["id"] == "base1-54"
+    assert r[0][2] >= 0.8
+
+
+def test_fusion_evolves_from_text_doesnt_win():
+    # the whole-card text mentions Caterpie ("Evolves from Caterpie"); the name bar says Metapod
+    idx = _index()
+    r = cardindex.rank(idx.text_scores(_fields(name="Metapod", hp="70",
+                                               text="Evolves from Caterpie Stun Spore")))
+    assert idx.rows[r[0][0]]["id"] == "base1-54"
+
+
+def test_fusion_keeps_owner_prefix():
+    idx = _index()
+    r = cardindex.rank(idx.text_scores(_fields(name="Brock's Vulpix", hp="50")))
+    assert idx.rows[r[0][0]]["id"] == "gym1-73"
+
+
+def test_fusion_unread_fields_rule_nothing_out():
+    idx = _index()
+    r = cardindex.rank(idx.text_scores(_fields(name="Metapod")))
+    tops = {idx.rows[i]["id"] for i, _, _ in r[:2]}
+    assert tops == {"base1-54", "xy12-4"}
+    assert r[0][2] < 0.8   # two printings tie: not sure, goes to the picker
+
+
+def test_picture_scores_prefer_near_hash():
+    idx = _index()
+    h = "ab" * 32
+    idx.rows[1]["phash"], idx.rows[1]["dhash"] = h, h
+    idx.rows[0]["phash"], idx.rows[0]["dhash"] = "54" * 32, "54" * 32
+    idx._hashes = None
+    s = idx.picture_scores(h, h)
+    assert s[1] == cardindex.W_PICTURE and s[0] == 0
+
+
+def test_index_roundtrip(tmp_path):
+    import gzip
+    import json
+    p = tmp_path / "i.json.gz"
+    rows = [[r.get(k) for k in cardindex.FIELDS] for r in _index().rows]
+    with gzip.open(p, "wt") as f:
+        json.dump({"version": 1, "fields": list(cardindex.FIELDS), "cards": rows}, f)
+    idx = cardindex.CardIndex.load(p)
+    assert idx.card(0)["set"]["printedTotal"] == 102
+
+
+def test_add_custom_card(tmp_path):
+    s = Store(tmp_path / "t.db")
+    c = s.add_custom("Wooloo", "015", "015", "McDonald's 2026")
+    assert c["id"].startswith("my-wooloo-015-")
+    assert [r["id"] for r in s.all_custom()] == [c["id"]]
+    idx = _index().with_extra([c])
+    r = cardindex.rank(idx.text_scores(_fields(name="Wooloo", number="15", total="15")))
+    assert idx.rows[r[0][0]]["id"] == c["id"]
+
+
+def test_find_card_prefers_the_guide():
+    frame = np.full((900, 1200, 3), 30, np.uint8)
+    big = np.array([[40, 60], [460, 60], [460, 650], [40, 650]], np.int32)       # a box at the side
+    card = np.array([[600, 150], [900, 150], [900, 570], [600, 570]], np.int32)  # card in the guide
+    cv2.fillPoly(frame, [big], (200, 60, 60))
+    cv2.fillPoly(frame, [card], (230, 230, 230))
+    q = cardmod.find_card(frame, prefer=(560, 100, 940, 620))
+    assert q is not None and q[:, 0].min() > 550

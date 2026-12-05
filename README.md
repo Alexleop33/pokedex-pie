@@ -7,11 +7,24 @@ collection on the device. It runs standalone, with no PC needed.
 
 ## How a scan works
 
-1. **Find the card.** OpenCV finds the card outline and flattens it to 630×880 (`pokedex/card.py`).
-2. **Read the text with OCR.** Tesseract reads the name strip and the collector number, such as `025/165` (`pokedex/ocr.py`).
-3. **Look it up.** The app searches [TCGdex](https://tcgdex.dev), which is free and needs no API key, by name, then by number and set size. When there are several candidates, it ranks them by name similarity and image hash (`pokedex/api.py`, `pokedex/identify.py`).
-4. **Fall back to image hashes.** If OCR fails, the app compares 256-bit pHash and dHash values against cards it has seen or indexed before (`pokedex/hashmatch.py`).
-5. **Save and announce.** The card goes into SQLite with prices from TCGplayer (USD) and Cardmarket (EUR), cached with a timestamp. The speaker reads the card out through espeak-ng.
+1. **Find the card.** OpenCV finds card-shaped outlines and keeps the one that sits in the on-screen guide, is big, and has an even border. Auto-capture waits until the card is still and the picture is sharp, then flattens it to 630×880 (`pokedex/card.py`).
+2. **Seen before?** A card you've scanned before matches its saved fingerprint instantly, offline (`pokedex/identify.py`).
+3. **Text check.** The app reads fixed spots on the card: the name bar, the HP, and the collector number such as `025/165`. It uses PaddleOCR's recogniser on onnxruntime, or Tesseract if that isn't installed. A whole-card Tesseract pass picks up attack names and the Pokédex number. Each read adds points to every card in the local index that agrees, and the points become a confidence (`pokedex/ocr.py`, `pokedex/cardindex.py`).
+4. **Picture check, only if the text left it unsure.** The scan's fingerprint is compared with every card's. The best 3 are then confirmed by matching keypoints against their official images (`pokedex/hashmatch.py`).
+5. **Still unsure? You pick.** The scan screen shows the best guesses as cards to tap, plus **ADD MY OWN** for cards the database doesn't have yet (new promos), **SCAN AGAIN** and **TYPE NAME**.
+6. **Save.** The card goes into SQLite with prices from TCGplayer (USD) and Cardmarket (EUR), cached with a timestamp, via [TCGdex](https://tcgdex.dev) (free, no API key).
+
+### The card index (build once)
+
+The scanner needs a local index of every card: names, numbers, set totals, HP, attack names and picture fingerprints. Build it on the PC (it downloads every card from TCGdex, so it takes a while, and resumes if interrupted):
+
+```powershell
+.\.venv\Scripts\python -m pokedex.app build-index --images
+```
+
+It writes `data/card_index.json.gz`. `scripts/deploy.ps1` copies it to the Pi. Without the index the app falls back to the old online-only lookup. Rebuild it when new sets come out.
+
+`python -m pokedex.app ocr-check` shows which OCR engine runs and how much memory it uses.
 
 ## The UI (`pokedex/gui.py`)
 

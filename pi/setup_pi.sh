@@ -37,7 +37,9 @@ apt-get install -y \
 
 echo "== 3/3 Python venv (uses system packages + imagehash) =="
 sudo -u "${SUDO_USER:-alex}" python3 -m venv --system-site-packages "$REPO/.venv"
-sudo -u "${SUDO_USER:-alex}" "$REPO/.venv/bin/pip" install --quiet imagehash
+sudo -u "${SUDO_USER:-alex}" "$REPO/.venv/bin/pip" install --quiet imagehash rapidfuzz onnxruntime
+# PaddleOCR's text recogniser model for the scanner (only the model file is used)
+sudo -u "${SUDO_USER:-alex}" "$REPO/.venv/bin/pip" install --quiet --no-deps rapidocr_onnxruntime==1.2.3
 
 usermod -aG spi,i2c,gpio,audio,video "${SUDO_USER:-alex}"
 

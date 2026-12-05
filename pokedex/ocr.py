@@ -8,6 +8,7 @@ import shutil
 import subprocess
 
 import cv2
+import numpy as np
 
 from . import card as cardmod
 from . import config
@@ -163,3 +164,136 @@ def read_anywhere(card_bgr):
         source = "dex" if name else None
     return dict(name=name, number=number, set_total=total, text=text, score=score,
                 flipped=flipped, card_words=words, name_source=source)
+
+
+# --- Fixed-region reads for the multi-check scanner --------------------------------
+class TesseractReader:
+    """Reads the fixed card regions with the Tesseract CLI."""
+    name = "tesseract"
+
+    def read(self, crops):
+        out = []
+        for key, im in crops:
+            if key == "name":
+                out.append(_tesseract(_prep(im, 2.0), psm=7))
+            elif key == "hp":
+                out.append(_tesseract(_prep(im, 2.0), psm=7, whitelist="0123456789HP"))
+            else:
+                out.append(_tesseract(_prep(im, 3.0), psm=7,
+                                      whitelist="0123456789/ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+        return out
+
+
+class PaddleReader:
+    """PaddleOCR's text-line recogniser (PP-OCR rec model) on onnxruntime.
+
+    Only the recogniser runs (no text detector): we already know where each field is,
+    and the detector alone needs several hundred MB. ~95 MB resident, measured.
+    The model file comes from the rapidocr_onnxruntime package; nothing else from it
+    is used, so its version doesn't matter.
+    """
+    name = "paddle"
+    HEIGHT = 48
+
+    def __init__(self):
+        import glob
+        import onnxruntime as ort
+        import rapidocr_onnxruntime
+        models = os.path.join(os.path.dirname(rapidocr_onnxruntime.__file__), "models")
+        paths = sorted(glob.glob(os.path.join(models, "*rec*.onnx")))
+        if not paths:
+            raise RuntimeError("no PaddleOCR recognition model found")
+        opt = ort.SessionOptions()
+        opt.enable_cpu_mem_arena = False
+        opt.intra_op_num_threads = config.OCR_THREADS
+        opt.log_severity_level = 3
+        self.sess = ort.InferenceSession(paths[-1], sess_options=opt,
+                                         providers=["CPUExecutionProvider"])
+        meta = self.sess.get_modelmeta().custom_metadata_map
+        self.chars = ["<blank>"] + meta["character"].splitlines() + [" "]
+        self.input = self.sess.get_inputs()[0].name
+
+    def _norm(self, im, width):
+        h, w = im.shape[:2]
+        nw = min(width, max(8, int(round(w * self.HEIGHT / max(h, 1)))))
+        x = cv2.resize(im, (nw, self.HEIGHT)).astype("float32") / 127.5 - 1.0
+        out = np.zeros((self.HEIGHT, width, 3), "float32")
+        out[:, :nw] = x
+        return out.transpose(2, 0, 1)
+
+    def read(self, crops):
+        ims = [im if im.ndim == 3 else cv2.cvtColor(im, cv2.COLOR_GRAY2BGR) for _, im in crops]
+        if not ims:
+            return []
+        width = max(min(int(np.ceil(im.shape[1] * self.HEIGHT / max(im.shape[0], 1))), 640)
+                    for im in ims)
+        batch = np.stack([self._norm(im, width) for im in ims])
+        probs = self.sess.run(None, {self.input: batch})[0]
+        out = []
+        for seq in probs.argmax(axis=2):
+            text, prev = [], 0
+            for i in seq:
+                if i != prev and i != 0 and i < len(self.chars):
+                    text.append(self.chars[i])
+                prev = i
+            out.append("".join(text))
+        return out
+
+
+_reader = None
+
+
+def field_reader():
+    """The best available reader (config.OCR_ENGINE), created once."""
+    global _reader
+    if _reader is None:
+        if config.OCR_ENGINE in ("auto", "paddle"):
+            try:
+                _reader = PaddleReader()
+            except Exception as e:  # not installed / no model: Tesseract it is
+                if config.OCR_ENGINE == "paddle":
+                    raise
+                print(f"[ocr] PaddleOCR unavailable ({e}); using Tesseract")
+        if _reader is None and available():
+            _reader = TesseractReader()
+    return _reader
+
+
+def _crops(card_bgr):
+    return [(k, cardmod.crop(card_bgr, b)) for k, b in config.FIELD_BOXES.items()]
+
+
+_KEY = lambda t: re.sub(r"[^a-z]", "", (t or "").lower())  # noqa: E731
+
+
+def read_fields(card_bgr, reader=None, full_text=True):
+    """Read the fixed regions, trying both ways up and keeping the better read.
+
+    Returns (fields, upright_card) where fields has name, hp, number, total, dex, text.
+    `text` is a whole-card Tesseract pass (attack names, Dex number); skip it with
+    full_text=False to save ~1 s on the Pi."""
+    reader = reader or field_reader()
+    if reader is None:
+        return None, card_bgr
+    best = None
+    for flipped in (False, True):
+        img = cv2.rotate(card_bgr, cv2.ROTATE_180) if flipped else card_bgr
+        texts = dict(zip(config.FIELD_BOXES, reader.read(_crops(img))))
+        quality = len(_KEY(texts["name"])) + 3 * bool(re.search(r"\d{2,3}", texts["hp"]))
+        if best is None or quality > best[0]:
+            best = (quality, flipped, img, texts)
+    _, flipped, img, t = best
+    hp = re.findall(r"(\d{2,3})", t["hp"].replace("O", "0"))
+    number, total = parse_number(t["numL"] + " " + t["numR"])
+    text = ""
+    if full_text and available():
+        text = _tesseract(_prep(img, 1.0, "otsu"), psm=11)
+        if not number:
+            number, total = parse_number(text)
+    dex = None
+    m = re.search(r"N[O0o]\s*[.,:]?\s*([0-9OoIl]{3,4})", text)
+    if m:
+        dex = int(m.group(1).translate(str.maketrans("OoIl", "0011")))
+    name = re.sub(r"\s*\d+\s*(HP)?\s*$", "", clean_name(t["name"])).strip()
+    return dict(name=name, raw_name=t["name"], hp=hp[-1] if hp else None, number=number,
+                total=total, dex=dex, text=text, flipped=flipped, raw=t), img
