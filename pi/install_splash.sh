@@ -5,7 +5,7 @@ set -e
 cd "$(dirname "$0")"
 T=/usr/share/plymouth/themes/pokedex
 mkdir -p "$T"
-cp splash/pokedex.plymouth splash/pokedex.script splash/splash.png splash/dot.png "$T/"
+rm -f "$T"/*.png; cp splash/pokedex.plymouth splash/pokedex.script splash/*.png "$T/"
 # keep one backup of the original boot files
 [ -f /boot/firmware/cmdline.txt.orig ] || cp /boot/firmware/cmdline.txt /boot/firmware/cmdline.txt.orig
 [ -f /boot/firmware/config.txt.orig ] || cp /boot/firmware/config.txt /boot/firmware/config.txt.orig

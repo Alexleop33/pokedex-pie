@@ -1,22 +1,48 @@
-# Full-screen splash image with three dots circling under it while the Pi boots.
-Window.SetBackgroundTopColor(0, 0, 0);
-Window.SetBackgroundBottomColor(0, 0, 0);
+# Rotating ball, a progress bar and a time-left guess while the Pi boots.
+# Plymouth remembers how long previous boots took (/var/lib/plymouth/boot-duration)
+# and hands us progress (0..1) against that, so the guess learns from past boots.
+Window.SetBackgroundTopColor(0.05, 0.08, 0.10);
+Window.SetBackgroundBottomColor(0.05, 0.08, 0.10);
 sw = Window.GetWidth();
 sh = Window.GetHeight();
-bg = Image("splash.png");
-bg_sprite = Sprite(bg.Scale(sw, sh));
-bg_sprite.SetPosition(0, 0, 0);
 
-dot = Image("dot.png");
-for (i = 0; i < 3; i++)
-  dots[i] = Sprite(dot);
-t = 0;
+ball = Image("ball.png");
+ball_sprite = Sprite(ball);
+bx = sw / 2 - ball.GetWidth() / 2;
+by = sh / 2 - ball.GetHeight() / 2 - 40;
+ball_sprite.SetPosition(bx, by, 10);
+
+bar_w = 260;
+bar_y = by + ball.GetHeight() + 40;
+track_sprite = Sprite(Image("track.png").Scale(bar_w, 8));
+track_sprite.SetPosition(sw / 2 - bar_w / 2, bar_y, 10);
+bar_img = Image("bar.png");
+bar_sprite = Sprite();
+bar_sprite.SetPosition(sw / 2 - bar_w / 2, bar_y, 11);
+label_sprite = Sprite();
+
+angle = 0;
+progress = 0;
 fun refresh() {
-  t++;
-  for (i = 0; i < 3; i++) {
-    a = t / 12 + i * 0.5;
-    dots[i].SetPosition(sw / 2 + Math.Cos(a) * 14 - 7, sh - sh / 6 + Math.Sin(a) * 14 - 7, 10);
-    dots[i].SetOpacity(1 - i * 0.3);
-  }
+  angle = angle + 0.08;
+  ball_sprite.SetImage(ball.Rotate(angle));
 }
 Plymouth.SetRefreshFunction(refresh);
+
+fun boot_progress(duration, p) {
+  progress = p;
+  w = Math.Int(bar_w * p);
+  if (w < 1) w = 1;
+  bar_sprite.SetImage(bar_img.Scale(w, 8));
+  if (p > 0.05) {
+    left = Math.Int(duration / p - duration);
+    if (left < 1) text = "Almost ready";
+    else text = "Loading... about " + left + " s";
+  } else {
+    text = "Loading...";
+  }
+  img = Image.Text(text, 0.55, 0.70, 0.72);
+  label_sprite.SetImage(img);
+  label_sprite.SetPosition(sw / 2 - img.GetWidth() / 2, bar_y + 18, 10);
+}
+Plymouth.SetBootProgressFunction(boot_progress);
