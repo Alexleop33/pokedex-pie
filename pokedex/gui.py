@@ -70,6 +70,9 @@ BACK_POS = (12, H - 60)
 KB_RECT = pygame.Rect(0, H - 232, W, 232)       # on-screen keyboard
 KB_VIEW = pygame.Rect(12, 12, W - 24, KB_RECT.y - 24)
 BINDER_COLS, BINDER_ROWS = 4, 2
+SEARCH_SMALL = pygame.Rect(W - 212, H - 56, 200, 44)     # binder search pill, bottom right
+SEARCH_TOP = pygame.Rect(W // 2 - 240, 10, 480, 44)      # where it glides to when tapped
+SEARCH_ANIM_S = 0.25
 
 _fonts = {}
 
@@ -261,6 +264,7 @@ class App:
         self.page = 0                 # binder page
         self.thumbs = {}              # card id -> pygame surface for the binder
         self.thumb_fetching = set()
+        self.search_anim = None       # (start time, going_up) while the search bar moves
         self.back_to = "home"         # where BACK goes from the card screen
         self.cam = None
         self.cam_tried = False
@@ -484,7 +488,11 @@ class App:
             return []  # the keyboard takes over the bottom of the screen
         B = Button
         if self.state == "binder":
-            back = self.back_button("collection", (W - 142, 10))
+            back = self.back_button("home", (W - 142, 10))
+            lst = B("LIST", lambda: self.goto("collection"), BLUE, BLUE_DARK, 44, w=100,
+                    radius=22, size=18)
+            lst.rect.topleft = (12, H - 56)
+            lst.placed = True
             prev = B("<", lambda: self.turn_page(-1), KEY, KEY_DARK, 48, BLACK, w=64,
                      radius=24, size=26)
             nxt = B(">", lambda: self.turn_page(+1), KEY, KEY_DARK, 48, BLACK, w=64,
@@ -493,11 +501,11 @@ class App:
             nxt.rect.bottomleft = (W // 2 + 70, H - 8)
             for b in (prev, nxt):
                 b.placed = True
-            return [back, prev, nxt]
+            return [back, prev, nxt, lst]
         if self.state == "home":
             bs = [B("SCAN", lambda: self.goto("scan"), GREEN, GREEN_DARK),
                   B("SEARCH", lambda: self.goto("search")),
-                  B("COLLECTION", lambda: self.goto("collection"), YELLOW, YELLOW_DARK, fg=BLACK)]
+                  B("COLLECTION", self.open_binder, YELLOW, YELLOW_DARK, fg=BLACK)]
             if not IS_PI:
                 bs.append(B("QUIT", self.quit, ORANGE, ORANGE_DARK))
         elif self.state == "scan" and self.cam:
@@ -544,7 +552,7 @@ class App:
             bs = [B("BINDER", self.open_binder, YELLOW, YELLOW_DARK, fg=BLACK),
                   B("SEARCH", lambda: self.open_kb("collection")),
                   B("SCAN", lambda: self.goto("scan"), GREEN, GREEN_DARK),
-                  self.back_button("home")]
+                  self.back_button("binder")]
         gap = 12 if len(bs) > 4 else 16
         y = 16
         for b in bs:
@@ -603,6 +611,39 @@ class App:
     def open_binder(self):
         self.page = 0
         self.goto("binder")
+
+    # --- binder search bar: a pill bottom-right that glides to the top middle ----------
+    def search_rect(self):
+        up = bool(self.kb) or bool(self.query)
+        if self.search_anim:
+            t0, going_up = self.search_anim
+            k = (time.time() - t0) / SEARCH_ANIM_S
+            if k >= 1:
+                self.search_anim = None
+                if going_up and not self.kb:
+                    self.open_binder_kb()
+            else:
+                k = 1 - (1 - k) ** 3  # ease out
+                a, b = (SEARCH_SMALL, SEARCH_TOP) if going_up else (SEARCH_TOP, SEARCH_SMALL)
+                lerp = lambda u, v: round(u + (v - u) * k)
+                return pygame.Rect(lerp(a.x, b.x), lerp(a.y, b.y), lerp(a.w, b.w),
+                                   lerp(a.h, b.h))
+            up = bool(self.kb) or bool(self.query)
+        return SEARCH_TOP if up else SEARCH_SMALL
+
+    def start_binder_search(self):
+        if not self.search_anim:
+            self.search_anim = (time.time(), True)
+
+    def open_binder_kb(self):
+        def change(v):
+            self.query, self.page = v, 0
+
+        def done(v):
+            self.close_kb()
+            if not v:  # nothing typed: the bar slides back to its corner
+                self.search_anim = (time.time(), False)
+        self.kb = Keyboard("Search your binder", self.query, change, done)
 
     def binder_rows(self):
         return self.filtered_rows()  # the binder honours the collection search
@@ -810,7 +851,7 @@ class App:
         a = max(0.0, min(1.0, (t - 0.9) / 0.5))
         if a:
             col = tuple(int(v * a) for v in WHITE)
-            msg = "Welcome Steph"
+            msg = "Happy Birthday Steph"
             tw = font(40).size(msg)[0]
             heart_w = 34
             x = cx - (tw + 14 + heart_w) // 2
@@ -885,13 +926,18 @@ class App:
         pages = self.binder_pages()
         self.page = min(self.page, pages - 1)
         per = BINDER_COLS * BINDER_ROWS
-        title = "Binder" + (f"  ·  “{self.query}”" if self.query else "")
-        text(s, title, (16, 14), 24, TEXT)
-        total, unique, value = self.stats()
-        text(s, f"{unique} cards  ·  {money(value)}", (16, 44), 15, TEXT_DIM)
+        if not self.kb:
+            text(s, "Binder", (16, 14), 24, TEXT)
+            total, unique, value = self.stats()
+            sub = f"{len(rows)} found" if self.query else f"{unique} cards  ·  {money(value)}"
+            text(s, sub, (16, 44), 15, TEXT_DIM)
         top, bottom = 72, H - 64
+        if self.kb:  # one row of matches between the search bar and the keyboard
+            top, bottom = SEARCH_TOP.bottom + 10, KB_RECT.y - 8
+            per = BINDER_COLS
         gap = 12
-        ph = (bottom - top - gap * (BINDER_ROWS - 1)) // BINDER_ROWS
+        nrows = 1 if self.kb else BINDER_ROWS
+        ph = (bottom - top - gap * (nrows - 1)) // nrows
         pw = int(ph * 63 / 88)
         x0 = (W - (pw * BINDER_COLS + gap * (BINDER_COLS - 1))) // 2
         self.list_hits = []
@@ -900,7 +946,7 @@ class App:
             rect = pygame.Rect(x0 + col * (pw + gap), top + row_i * (ph + gap), pw, ph)
             pygame.draw.rect(s, SCREEN, rect, border_radius=8)       # the plastic pocket
             pygame.draw.rect(s, SCREEN_LINE, rect, 2, border_radius=8)
-            idx = self.page * per + i
+            idx = (0 if self.kb else self.page * per) + i
             if idx >= len(rows):
                 continue
             r, price = rows[idx]
@@ -929,7 +975,12 @@ class App:
         if not rows:
             text(s, "No cards yet. Scan one!" if not self.query else
                  f"No matches for “{self.query}”", (W // 2, H // 2), 22, TEXT_DIM, "center")
-        text(s, f"Page {self.page + 1} of {pages}", (W // 2, H - 32), 16, TEXT_DIM, "center")
+        if not self.kb:
+            text(s, f"Page {self.page + 1} of {pages}", (W // 2, H - 32), 16, TEXT_DIM,
+                 "center")
+        self.draw_field(self.search_rect(), self.query,
+                        "Search" if not (self.kb or self.query or self.search_anim)
+                        else "Search name, set, number or note", "binder", bool(self.kb))
 
     def draw_home(self):
         s, v = self.surf, VIEW
@@ -1109,9 +1160,12 @@ class App:
             return
         if self.state == "binder":
             self.draw_binder()
-            self.draw_overlay_full()
-            for b in buttons:
-                b.draw(self.surf)
+            if self.kb:
+                self.kb.draw(self.surf)
+            else:
+                self.draw_overlay_full()
+                for b in buttons:
+                    b.draw(self.surf)
             pygame.display.flip()
             return
         if self.full_scan():
@@ -1217,14 +1271,18 @@ class App:
             return
         for key, rect in self.field_hits.items():
             if rect.collidepoint(pos):
-                if key.endswith(":clear"):
-                    if key.startswith("collection"):
+                if key == "binder" and not self.kb:
+                    self.start_binder_search()
+                elif key.endswith(":clear"):
+                    if key.startswith(("collection", "binder")):
                         self.query = ""
+                        if key.startswith("binder") and not self.kb:
+                            self.search_anim = (time.time(), False)
                     else:
                         self.net_query, self.net_results, self.net_note = "", [], ""
                     if self.kb:
                         self.kb.value = ""
-                elif not self.kb:
+                elif not self.kb and key != "binder":
                     self.open_kb(key)
                 return
         for rect, (kind, card_id) in self.list_hits:
@@ -1261,7 +1319,8 @@ class App:
                 # Redraw only when something can have changed (keeps the Pi Zero cool);
                 # twice a second keeps the text caret blinking.
                 now = time.time()
-                if events or had_result or self.busy or self.state in ("scan", "boot") \
+                if events or had_result or self.busy or self.search_anim \
+                        or self.state in ("scan", "boot") \
                         or self.want_shot or now - last_draw > (0.5 if self.kb else 1.0):
                     self.draw(buttons)
                     last_draw = now
