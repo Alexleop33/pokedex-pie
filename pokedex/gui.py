@@ -59,12 +59,17 @@ WHITE = (250, 250, 250)
 KEY = (236, 236, 232)
 KEY_DARK = (160, 160, 156)
 
-PANEL = pygame.Rect(16, 84, 560, 384)          # bezel around the screen
-VIEW = pygame.Rect(PANEL.x + 14, PANEL.y + 22, PANEL.w - 28, PANEL.h - 50)
-SIDE_X, SIDE_W = 600, 182                      # button column on the other "half"
+# The 3D-printed case is the "Pokédex"; the screen is just the screen.
+BG = (12, 20, 25)
+BAR_BG = (7, 12, 16)
+BAR_W = 176                                     # button bar down the right edge
+BAR = pygame.Rect(W - BAR_W, 0, BAR_W, H)
+SIDE_X, SIDE_W = BAR.x + 14, BAR_W - 28
+VIEW = pygame.Rect(12, 12, BAR.x - 24, H - 84)  # content; BACK lives below it, bottom left
+BACK_POS = (12, H - 60)
 KB_RECT = pygame.Rect(0, H - 232, W, 232)       # on-screen keyboard
-KB_PANEL = pygame.Rect(10, 80, W - 20, KB_RECT.y - 86)
-KB_VIEW = pygame.Rect(KB_PANEL.x + 12, KB_PANEL.y + 10, KB_PANEL.w - 24, KB_PANEL.h - 20)
+KB_VIEW = pygame.Rect(12, 12, W - 24, KB_RECT.y - 24)
+BINDER_COLS, BINDER_ROWS = 4, 2
 
 _fonts = {}
 
@@ -92,6 +97,20 @@ def text(surf, s, pos, size=20, color=TEXT, anchor="topleft", max_w=None):
     r = img.get_rect(**{anchor: pos})
     surf.blit(img, r)
     return r
+
+
+def draw_heart(surf, center, width, color, thickness=3):
+    """Outlined heart drawn as a shape (no emoji, so any font works)."""
+    import math
+    cx, cy = center
+    k = width / 32.0
+    pts = []
+    for i in range(64):
+        t = 2 * math.pi * i / 64
+        x = 16 * math.sin(t) ** 3
+        y = 13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)
+        pts.append((cx + x * k, cy - y * k))
+    pygame.draw.polygon(surf, color, pts, thickness)
 
 
 def money(v):
@@ -212,8 +231,8 @@ class Keyboard:
             self.type(label)
 
     def draw(self, surf):
-        pygame.draw.rect(surf, RED_DARK, KB_RECT)
-        pygame.draw.line(surf, RED_EDGE, (0, KB_RECT.y), (W, KB_RECT.y), 4)
+        pygame.draw.rect(surf, BAR_BG, KB_RECT)
+        pygame.draw.line(surf, SCREEN_LINE, (0, KB_RECT.y), (W, KB_RECT.y), 2)
         styles = {"DONE": (GREEN, GREEN_DARK, WHITE), "CLEAR": (ORANGE, ORANGE_DARK, WHITE),
                   "123": (YELLOW, YELLOW_DARK, BLACK), "ABC": (YELLOW, YELLOW_DARK, BLACK),
                   "DEL": (BLUE, BLUE_DARK, WHITE)}
@@ -237,7 +256,11 @@ class App:
         self.store = Store()
         self.results = queue.Queue()
         self.busy = None              # status text while a worker runs
-        self.state = "home"
+        self.state = "boot"           # opening animation first, then home
+        self.boot_t0 = time.time()
+        self.page = 0                 # binder page
+        self.thumbs = {}              # card id -> pygame surface for the binder
+        self.thumb_fetching = set()
         self.back_to = "home"         # where BACK goes from the card screen
         self.cam = None
         self.cam_tried = False
@@ -430,7 +453,8 @@ class App:
                 pass
         if self.card_new or self.state == "scan":
             self.last_scan = self.card.get("name")
-        self.back_to = self.state if self.state in ("collection", "search") else "home"
+        self.back_to = self.state if self.state in ("collection", "search", "binder") \
+            else "home"
         self.confirm_delete = False
         self.goto("card")
         self.message = self.card.pop("_note", "") or ""
@@ -448,10 +472,28 @@ class App:
         if state in ("collection", "search"):
             self.scroll = 0
 
+    def back_button(self, target, pos=BACK_POS, w=130):
+        b = Button("BACK", lambda: self.goto(target), ORANGE, ORANGE_DARK, 48, w=w,
+                   radius=24, size=20)
+        b.rect.topleft = pos
+        b.placed = True
+        return b
+
     def buttons(self):
-        if self.kb:
+        if self.kb or self.state == "boot":
             return []  # the keyboard takes over the bottom of the screen
         B = Button
+        if self.state == "binder":
+            back = self.back_button("collection", (W - 142, 10))
+            prev = B("<", lambda: self.turn_page(-1), KEY, KEY_DARK, 48, BLACK, w=64,
+                     radius=24, size=26)
+            nxt = B(">", lambda: self.turn_page(+1), KEY, KEY_DARK, 48, BLACK, w=64,
+                    radius=24, size=26)
+            prev.rect.bottomright = (W // 2 - 70, H - 8)
+            nxt.rect.bottomleft = (W // 2 + 70, H - 8)
+            for b in (prev, nxt):
+                b.placed = True
+            return [back, prev, nxt]
         if self.state == "home":
             bs = [B("SCAN", lambda: self.goto("scan"), GREEN, GREEN_DARK),
                   B("SEARCH", lambda: self.goto("search")),
@@ -462,14 +504,12 @@ class App:
             # live feed fills the screen; controls float on top of it
             shutter = B("SCAN", self.capture, RED, RED_DARK, 96, w=96, radius=48, size=22)
             shutter.rect.center = (W - 70, H // 2)
-            back = B("BACK", lambda: self.goto("home"), ORANGE, ORANGE_DARK, 48, w=120,
-                     radius=24, size=20)
-            back.rect.topleft = (14, 14)
+            back = self.back_button("home", (14, H - 62), 120)
             auto = (B("AUTO ON", self.toggle_auto, GREEN, GREEN_DARK, 48, w=150, radius=24,
                       size=18) if self.auto else
                     B("AUTO OFF", self.toggle_auto, KEY, KEY_DARK, 48, BLACK, w=150, radius=24,
                       size=18))
-            auto.rect.topleft = (146, 14)
+            auto.rect.topleft = (14, 14)
             bs = [shutter, back, auto]
             if self.message:  # last scan failed: offer typing the name instead
                 typ = B("TYPE NAME", self.type_name, BLUE, BLUE_DARK, 48, w=150, radius=24,
@@ -479,7 +519,7 @@ class App:
             if not IS_PI:
                 load = B("LOAD IMAGE", self.load_image, YELLOW, YELLOW_DARK, 48, BLACK,
                          w=160, radius=24, size=18)
-                load.rect.bottomleft = (14, H - 20)
+                load.rect.topleft = (174, 14)
                 bs.append(load)
             for b in bs:
                 b.placed = True
@@ -487,7 +527,7 @@ class App:
             bs = [B("CAPTURE", self.capture, GREEN, GREEN_DARK)]
             if not IS_PI:
                 bs.append(B("LOAD IMAGE", self.load_image, YELLOW, YELLOW_DARK, fg=BLACK))
-            bs.append(B("BACK", lambda: self.goto("home"), ORANGE, ORANGE_DARK))
+            bs.append(self.back_button("home"))
         elif self.state == "card":
             if self.card_qty:
                 bs = [B("+1", lambda: self.change_qty(+1), GREEN, GREEN_DARK, 58),
@@ -497,16 +537,16 @@ class App:
                         ORANGE, ORANGE_DARK, 58)]
             else:
                 bs = [B("ADD", lambda: self.change_qty(+1), GREEN, GREEN_DARK, 58)]
-            bs.append(B("BACK", lambda: self.goto(self.back_to), RED_HI, RED_DARK, 58))
+            bs.append(self.back_button(self.back_to))
         elif self.state == "search":
-            bs = [B("TYPE", lambda: self.open_kb("net")),
-                  B("BACK", lambda: self.goto("home"), ORANGE, ORANGE_DARK)]
+            bs = [B("TYPE", lambda: self.open_kb("net")), self.back_button("home")]
         else:  # collection
-            bs = [B("SEARCH", lambda: self.open_kb("collection")),
+            bs = [B("BINDER", self.open_binder, YELLOW, YELLOW_DARK, fg=BLACK),
+                  B("SEARCH", lambda: self.open_kb("collection")),
                   B("SCAN", lambda: self.goto("scan"), GREEN, GREEN_DARK),
-                  B("BACK", lambda: self.goto("home"), ORANGE, ORANGE_DARK)]
+                  self.back_button("home")]
         gap = 12 if len(bs) > 4 else 16
-        y = 96
+        y = 16
         for b in bs:
             if not b.placed:
                 b.rect.topleft = (SIDE_X, y)
@@ -559,6 +599,49 @@ class App:
                 return ("fail", "Camera gave no picture")
             return self.job_scan(frame)
         self.run_job("Focusing…", grab_and_scan)
+
+    def open_binder(self):
+        self.page = 0
+        self.goto("binder")
+
+    def binder_rows(self):
+        return self.filtered_rows()  # the binder honours the collection search
+
+    def binder_pages(self):
+        per = BINDER_COLS * BINDER_ROWS
+        return max(1, (len(self.binder_rows()) + per - 1) // per)
+
+    def turn_page(self, d):
+        self.page = max(0, min(self.binder_pages() - 1, self.page + d))
+
+    def thumb(self, row):
+        """Card art for a binder pocket: cached official image, else our own scan."""
+        cid = row["card_id"]
+        if cid in self.thumbs:
+            return self.thumbs[cid]
+        path = config.DATA_DIR / "img" / f"{cid}.jpg"
+        if not path.exists():
+            path = Path(row["scan_path"]) if row["scan_path"] else None
+            if cid not in self.thumb_fetching:  # fetch the official art in the background
+                self.thumb_fetching.add(cid)
+                threading.Thread(target=self._fetch_thumb, args=(cid,), daemon=True).start()
+        if not path or not path.exists():
+            return None
+        try:
+            img = pygame.image.load(str(path)).convert()
+        except pygame.error:
+            return None
+        self.thumbs[cid] = img
+        return img
+
+    def _fetch_thumb(self, cid):
+        try:
+            row = Store().get_card(cid)
+            c = json.loads(row["data"]) if row and row["data"] else api.get_card(cid)
+            if self._card_image_path(c):
+                self.thumbs.pop(cid, None)  # reload the official art next frame
+        except Exception:
+            pass
 
     def type_name(self):
         self.message = ""
@@ -689,67 +772,53 @@ class App:
     def view(self):
         return KB_VIEW if self.kb else VIEW
 
-    def draw_shell(self):
+    def draw_background(self):
+        """Plain full-screen layout: content on the left, button bar on the right."""
         s = self.surf
-        s.fill(RED)
-        # darker lower edge and the stepped top band
-        pygame.draw.rect(s, RED_DARK, (0, H - 6, W, 6))
-        pygame.draw.polygon(s, RED_DARK, [(0, 70), (300, 70), (340, 50), (W, 50), (W, 58),
-                                          (344, 58), (304, 78), (0, 78)])
-        pygame.draw.line(s, RED_HI, (0, 69), (299, 69), 2)
-        pygame.draw.line(s, RED_HI, (341, 49), (W, 49), 2)
-        # glossy blue lens
-        cx, cy = 50, 38
-        pygame.draw.circle(s, BLACK, (cx, cy), 34)
-        pygame.draw.circle(s, WHITE, (cx, cy), 31)
-        pygame.draw.circle(s, BEZEL_SHADE, (cx, cy), 31, 2)
-        blink = self.busy and (pygame.time.get_ticks() // 250) % 2
-        for r, col in ((25, LENS_DARK), (21, BLUE if blink else LENS), (13, (90, 185, 255))):
-            pygame.draw.circle(s, col, (cx + (25 - r) // 4, cy + (25 - r) // 4), r)
-        pygame.draw.circle(s, BLACK, (cx, cy), 25, 2)
-        pygame.draw.ellipse(s, (215, 240, 255), (cx - 15, cy - 16, 12, 9))
-        # red / yellow / green lights
-        for i, c in enumerate([(236, 40, 50), YELLOW, GREEN]):
-            x = 106 + i * 26
-            pygame.draw.circle(s, BLACK, (x, 20), 10)
-            pygame.draw.circle(s, c, (x, 20), 8)
-            pygame.draw.circle(s, WHITE, (x - 3, 17), 2)
-        text(s, "POKÉDEX", (W - 22, 8), 30, WHITE, "topright")
+        s.fill(BG)
         if self.kb:
+            self.draw_screen(KB_VIEW)
             return
-        # hinge between the two halves
-        hinge = pygame.Rect(SIDE_X - 18, 84, 10, H - 96)
-        pygame.draw.rect(s, RED_EDGE, hinge, border_radius=4)
-        for y in range(hinge.y + 20, hinge.bottom - 10, 60):
-            pygame.draw.rect(s, RED_DARK, (hinge.x + 2, y, 6, 28), border_radius=3)
-        # screen bezel: two red dots on top, red button + speaker grille below
-        pygame.draw.rect(s, BLACK, PANEL.move(0, 4), border_radius=14)
-        pygame.draw.rect(s, BEZEL, PANEL, border_radius=14)
-        pygame.draw.rect(s, BLACK, PANEL, 3, border_radius=14)
-        for dx in (PANEL.w // 2 - 12, PANEL.w // 2 + 12):
-            pygame.draw.circle(s, (236, 40, 50), (PANEL.x + dx, PANEL.y + 11), 4)
-        pygame.draw.circle(s, (236, 40, 50), (PANEL.x + 24, PANEL.bottom - 14), 7)
-        pygame.draw.circle(s, BLACK, (PANEL.x + 24, PANEL.bottom - 14), 7, 2)
-        for i in range(4):
-            y = PANEL.bottom - 21 + i * 5
-            pygame.draw.line(s, BLACK, (PANEL.right - 70, y), (PANEL.right - 24, y), 2)
+        pygame.draw.rect(s, BAR_BG, BAR)
+        pygame.draw.line(s, SCREEN_LINE, (BAR.x, 0), (BAR.x, H), 2)
         self.draw_screen(VIEW)
 
     def draw_screen(self, v):
         s = self.surf
-        pygame.draw.rect(s, SCREEN, v, border_radius=6)
-        for x in range(v.x + 20, v.right, 20):  # faint touch-screen grid
-            pygame.draw.line(s, SCREEN_GRID, (x, v.y + 2), (x, v.bottom - 3))
-        for y in range(v.y + 20, v.bottom, 20):
-            pygame.draw.line(s, SCREEN_GRID, (v.x + 2, y), (v.right - 3, y))
-        pygame.draw.rect(s, BLACK, v, 2, border_radius=6)
+        pygame.draw.rect(s, SCREEN, v, border_radius=12)
+        pygame.draw.rect(s, SCREEN_LINE, v, 1, border_radius=12)
 
-    def draw_kb_panel(self):
+    def draw_boot(self):
+        """Opening animation (~2.4 s): a lens lights up, rings pulse out, title fades in."""
         s = self.surf
-        pygame.draw.rect(s, BLACK, KB_PANEL.move(0, 4), border_radius=14)
-        pygame.draw.rect(s, BEZEL, KB_PANEL, border_radius=14)
-        pygame.draw.rect(s, BLACK, KB_PANEL, 3, border_radius=14)
-        self.draw_screen(KB_VIEW)
+        t = time.time() - self.boot_t0
+        cx, cy = W // 2, H // 2 - 20
+        s.fill(BLACK)
+        ease = lambda x: 1 - (1 - max(0.0, min(1.0, x))) ** 3
+        r = int(8 + 82 * ease((t - 0.15) / 0.7))
+        for i in range(3):  # rings rippling outwards
+            k = (t - 0.5 - i * 0.22) / 0.9
+            if 0 < k < 1:
+                rr = int(r + 170 * ease(k))
+                c = tuple(int(v * (1 - k)) for v in LENS)
+                pygame.draw.circle(s, c, (cx, cy), rr, 3)
+        glow = min(1.0, max(0.0, (t - 0.1) / 0.5))
+        pygame.draw.circle(s, tuple(int(v * glow) for v in LENS_DARK), (cx, cy), r + 10)
+        pygame.draw.circle(s, tuple(int(v * glow) for v in LENS), (cx, cy), r)
+        pygame.draw.circle(s, tuple(int(v * glow) for v in (150, 210, 255)),
+                           (cx - r // 3, cy - r // 3), max(2, r // 4))
+        a = max(0.0, min(1.0, (t - 0.9) / 0.5))
+        if a:
+            col = tuple(int(v * a) for v in WHITE)
+            msg = "Welcome Steph"
+            tw = font(40).size(msg)[0]
+            heart_w = 34
+            x = cx - (tw + 14 + heart_w) // 2
+            text(s, msg, (x, cy + 130), 40, col, "midleft")
+            draw_heart(s, (x + tw + 14 + heart_w // 2, cy + 132), heart_w,
+                       tuple(int(v * a) for v in (255, 110, 140)))
+        if t > 2.6:
+            self.state = "home"
 
     def draw_field(self, rect, value, placeholder, key, active=False):
         """Search box. Tapping it opens the keyboard; the X clears it."""
@@ -807,6 +876,60 @@ class App:
             bar_h = max(24, track.h * v.h // (len(rows) * row_h))
             bar_y = track.y + (track.h - bar_h) * self.scroll // max(1, len(rows) * row_h - v.h)
             pygame.draw.rect(s, SCREEN_LINE, (v.right - 6, bar_y, 3, bar_h), border_radius=2)
+
+    def draw_binder(self):
+        """Full-screen binder: pockets of card art, swipe or < > to turn pages."""
+        s = self.surf
+        s.fill(BG)
+        rows = self.binder_rows()
+        pages = self.binder_pages()
+        self.page = min(self.page, pages - 1)
+        per = BINDER_COLS * BINDER_ROWS
+        title = "Binder" + (f"  ·  “{self.query}”" if self.query else "")
+        text(s, title, (16, 14), 24, TEXT)
+        total, unique, value = self.stats()
+        text(s, f"{unique} cards  ·  {money(value)}", (16, 44), 15, TEXT_DIM)
+        top, bottom = 72, H - 64
+        gap = 12
+        ph = (bottom - top - gap * (BINDER_ROWS - 1)) // BINDER_ROWS
+        pw = int(ph * 63 / 88)
+        x0 = (W - (pw * BINDER_COLS + gap * (BINDER_COLS - 1))) // 2
+        self.list_hits = []
+        for i in range(per):
+            col, row_i = i % BINDER_COLS, i // BINDER_COLS
+            rect = pygame.Rect(x0 + col * (pw + gap), top + row_i * (ph + gap), pw, ph)
+            pygame.draw.rect(s, SCREEN, rect, border_radius=8)       # the plastic pocket
+            pygame.draw.rect(s, SCREEN_LINE, rect, 2, border_radius=8)
+            idx = self.page * per + i
+            if idx >= len(rows):
+                continue
+            r, price = rows[idx]
+            img = self.thumb(r)
+            inner = rect.inflate(-8, -8)
+            if img:
+                key = (r["card_id"], inner.size)
+                cache = getattr(self, "_scaled", {})
+                if key not in cache:
+                    cache[key] = pygame.transform.smoothscale(img, inner.size)
+                    self._scaled = cache
+                s.blit(cache[key], inner)
+            else:
+                text(s, r["name"], (inner.centerx, inner.centery - 10), 15, TEXT, "center",
+                     inner.w - 8)
+                text(s, f"#{r['number']}", (inner.centerx, inner.centery + 12), 13, TEXT_DIM,
+                     "center")
+            if r["qty"] > 1:
+                badge = pygame.Rect(0, 0, 34, 22)
+                badge.topright = (inner.right - 2, inner.y + 2)
+                pygame.draw.rect(s, BLACK, badge, border_radius=11)
+                text(s, f"x{r['qty']}", badge.center, 14, GREEN, "center")
+            pygame.draw.line(s, (60, 90, 100), (rect.x + 10, rect.y + 5),
+                             (rect.right - 10, rect.y + 5), 1)  # sleeve opening
+            self.list_hits.append((rect, ("own", r["card_id"])))
+        if not rows:
+            text(s, "No cards yet. Scan one!" if not self.query else
+                 f"No matches for “{self.query}”", (W // 2, H // 2), 22, TEXT_DIM, "center")
+        text(s, f"Page {self.page + 1} of {pages}", (W // 2, H - 32), 16, TEXT_DIM, "center")
 
     def draw_home(self):
         s, v = self.surf, VIEW
@@ -866,12 +989,6 @@ class App:
         hint.midbottom = (W // 2, H - 4)
         pygame.draw.rect(s, BLACK, hint, border_radius=17)
         text(s, msg, hint.center, 16, TEXT, "center")
-        # small lens badge so it still reads as the Pokédex
-        pygame.draw.circle(s, WHITE, (W - 40, 40), 22)
-        pygame.draw.circle(s, LENS_DARK, (W - 40, 40), 17)
-        pygame.draw.circle(s, BLUE if (pygame.time.get_ticks() // 500) % 2 else LENS,
-                           (W - 40, 40), 13)
-        pygame.draw.circle(s, BLACK, (W - 40, 40), 22, 2)
 
     def draw_scan(self):
         s, v = self.surf, VIEW
@@ -961,6 +1078,14 @@ class App:
             x = r.right + 2 if val else box.x + 14
             pygame.draw.line(s, BLACK, (x, box.y + 14), (x, box.bottom - 14), 2)
 
+    def draw_overlay_full(self):
+        if self.busy:
+            box = pygame.Rect(0, 0, 360, 84)
+            box.center = (W // 2, H // 2)
+            pygame.draw.rect(self.surf, BLACK, box, border_radius=12)
+            pygame.draw.rect(self.surf, LENS, box, 3, border_radius=12)
+            text(self.surf, self.busy, box.center, 24, TEXT, "center")
+
     def draw_overlay(self):
         s, v = self.surf, (pygame.Rect(0, 0, W, H) if self.full_scan() else self.view())
         if self.busy:
@@ -978,6 +1103,17 @@ class App:
 
     def draw(self, buttons):
         self.field_hits = {}
+        if self.state == "boot":
+            self.draw_boot()
+            pygame.display.flip()
+            return
+        if self.state == "binder":
+            self.draw_binder()
+            self.draw_overlay_full()
+            for b in buttons:
+                b.draw(self.surf)
+            pygame.display.flip()
+            return
         if self.full_scan():
             self.draw_scan_full()
             self.draw_overlay()
@@ -985,9 +1121,8 @@ class App:
                 b.draw(self.surf)
             pygame.display.flip()
             return
-        self.draw_shell()
+        self.draw_background()
         if self.kb:
-            self.draw_kb_panel()
             if self.state == "card":
                 self.draw_note_editor()
             elif self.state == "search":
@@ -1032,6 +1167,19 @@ class App:
         scrollable = self.state in ("collection", "search")
         if ev.type == pygame.MOUSEWHEEL and scrollable:
             self.scroll -= ev.y * 40
+        if self.state == "boot":
+            if ev.type == pygame.MOUSEBUTTONUP:
+                self.state = "home"  # tap to skip the intro
+            return
+        if ev.type == pygame.MOUSEBUTTONUP and ev.button == 1 and self.state == "binder" \
+                and self.drag_from:
+            dx = ev.pos[0] - self.drag_from[0][0]
+            if abs(dx) > 60:  # swipe = turn the page
+                self.drag_from = None
+                self.turn_page(-1 if dx > 0 else +1)
+                for b in buttons:
+                    b.pressed = False
+                return
         if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
             if self.kb and KB_RECT.collidepoint(ev.pos):
                 self.kb.pressed = self.kb.key_at(ev.pos)
@@ -1080,7 +1228,8 @@ class App:
                     self.open_kb(key)
                 return
         for rect, (kind, card_id) in self.list_hits:
-            if rect.collidepoint(pos) and self.view().collidepoint(pos):
+            if rect.collidepoint(pos) and (self.state == "binder"
+                                           or self.view().collidepoint(pos)):
                 self.close_kb()
                 self.run_job("Loading…", self.job_open_card, card_id)
                 return
@@ -1112,7 +1261,7 @@ class App:
                 # Redraw only when something can have changed (keeps the Pi Zero cool);
                 # twice a second keeps the text caret blinking.
                 now = time.time()
-                if events or had_result or self.busy or self.state == "scan" \
+                if events or had_result or self.busy or self.state in ("scan", "boot") \
                         or self.want_shot or now - last_draw > (0.5 if self.kb else 1.0):
                     self.draw(buttons)
                     last_draw = now
@@ -1121,6 +1270,9 @@ class App:
                         config.DATA_DIR.mkdir(parents=True, exist_ok=True)
                         pygame.image.save(self.surf, str(config.DATA_DIR / "screenshot.png"))
                 self.clock.tick(12 if self.state == "scan" else 30)
+                if self.state == "binder" and self.thumb_fetching and \
+                        any(cid not in self.thumbs for cid in self.thumb_fetching):
+                    last_draw = 0.0  # redraw soon so freshly downloaded art shows up
         except SystemExit:
             pass
         finally:
