@@ -63,11 +63,35 @@ def _edge_maps(gray):
     yield cv2.morphologyEx(255 - th, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
 
 
-def find_card(frame_bgr, min_area_frac=0.08):
-    """Return the 4 corner points of the largest card-shaped quad, or None."""
+def _box_iou(q, box):
+    """Overlap of a quad's bounding box with box (x0, y0, x1, y1), 0..1."""
+    x0, y0 = q.min(0)
+    x1, y1 = q.max(0)
+    ix = max(0.0, min(x1, box[2]) - max(x0, box[0]))
+    iy = max(0.0, min(y1, box[3]) - max(y0, box[1]))
+    inter = ix * iy
+    union = (x1 - x0) * (y1 - y0) + (box[2] - box[0]) * (box[3] - box[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _border_even(frame_bgr, q):
+    """0..1: how even the colour is along the inside edge of the quad. A card's border
+    is one colour (yellow, silver, white...); a patch of cloth or a desk edge isn't."""
+    small = cv2.warpPerspective(
+        frame_bgr, cv2.getPerspectiveTransform(_order_corners(q), np.float32(
+            [[0, 0], [62, 0], [62, 87], [0, 87]])), (63, 88))
+    ring = np.concatenate([small[1:3, 4:-4].reshape(-1, 3), small[-3:-1, 4:-4].reshape(-1, 3),
+                           small[4:-4, 1:3].reshape(-1, 3), small[4:-4, -3:-1].reshape(-1, 3)])
+    spread = float(ring.astype(np.float32).std(axis=0).mean())
+    return max(0.0, 1.0 - spread / 60.0)
+
+
+def card_candidates(frame_bgr, min_area_frac=0.08, limit=8):
+    """Card-shaped quads in the frame, from strict to loose edge maps (deduplicated)."""
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
     min_area = min_area_frac * gray.shape[0] * gray.shape[1]
     max_area = 0.95 * gray.shape[0] * gray.shape[1]
+    found = []
     for edges in _edge_maps(gray):
         contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
         for c in sorted(contours, key=lambda c: cv2.contourArea(cv2.convexHull(c)), reverse=True)[:30]:
@@ -77,9 +101,42 @@ def find_card(frame_bgr, min_area_frac=0.08):
             if area > max_area:
                 continue
             q = _quad_from_contour(c)
-            if q is not None and _card_shaped(q) and not _hugs_border(q, gray.shape):
-                return q
-    return None
+            if q is None or not _card_shaped(q) or _hugs_border(q, gray.shape):
+                continue
+            if any(float(np.abs(q - f).max()) < 0.02 * gray.shape[1] for f in found):
+                continue  # same outline from another edge map
+            found.append(q)
+            if len(found) >= limit:
+                return found
+    return found
+
+
+def find_card(frame_bgr, min_area_frac=0.08, prefer=None):
+    """Return the 4 corner points of the most likely card, or None.
+
+    prefer: (x0, y0, x1, y1) of the on-screen guide in frame pixels. Outlines that sit
+    in the guide, are big, and have an even border win; this stops the scanner
+    locking onto a box, a phone or a patterned cloth next to the card."""
+    cands = card_candidates(frame_bgr, min_area_frac)
+    if not cands:
+        return None
+    if len(cands) == 1 and prefer is None:
+        return cands[0]
+    h, w = frame_bgr.shape[:2]
+
+    def score(q):
+        area = cv2.contourArea(q.astype(np.float32)) / (w * h)
+        s = 1.5 * area + 0.8 * _border_even(frame_bgr, q)
+        if prefer is not None:
+            s += 2.0 * _box_iou(q, prefer)
+        return s
+    return max(cands, key=score)
+
+
+def sharpness(img_bgr):
+    """Variance of the Laplacian: higher = sharper. Only compare within one camera."""
+    g = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
+    return float(cv2.Laplacian(g, cv2.CV_64F).var())
 
 
 def warp_card(frame_bgr, corners):

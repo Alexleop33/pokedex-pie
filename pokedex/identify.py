@@ -1,13 +1,15 @@
 """Card image -> card record. OCR first, image hash as fallback."""
 import json
 import re
+import time
 
 import cv2
 from dataclasses import dataclass, field
 
-from . import api, config, hashmatch, ocr
+from . import api, cardindex, config, hashmatch, ocr
 
 CUSTOM_PREFIX = "my-"   # ids of cards you added yourself
+MIN_SURE_POINTS = 7.0   # one weak check alone (say just the HP) is never "sure"
 
 
 @dataclass
@@ -18,6 +20,8 @@ class Result:
     note: str = ""
     sure: bool = False           # False: show the "which card is it?" picker
     alternatives: list = field(default_factory=list)  # other likely cards
+    confidence: float = 0.0
+    timing: dict = field(default_factory=dict)
 
     @property
     def ok(self):
@@ -134,8 +138,119 @@ def _dedupe(cards):
     return out
 
 
-def identify(store, card_bgr):
-    """Name + collector number are the key.
+def identify(store, card_bgr, index=None):
+    """Card photo (already flattened) -> Result.
+
+    0. Cards you've scanned before: a near-identical fingerprint is an instant match.
+    1. Text check: read the name bar, HP, collector number (+ attack names from a
+       whole-card pass) and score every card in the local index on what agrees.
+    2. Picture check, only if the text left it uncertain: compare the scan's
+       fingerprint with every card's, then confirm the best 3 by matching keypoints
+       against their official images (needs those images: cached or online).
+    3. Still unsure: res.sure is False and res.alternatives holds the next best cards,
+       for the "which card is it?" picker (which also offers adding your own card).
+    Without an index yet, falls back to the old online-only lookup.
+    """
+    res = Result()
+    seen = seen_matches(store, card_bgr)
+    if seen and seen[0][0] <= config.SEEN_SURE_DISTANCE:
+        res.card, res.method, res.sure = seen[0][1], "seen", True
+        res.note = ""
+        res.alternatives = [c for _, c in seen[1:]]
+        res.confidence = 1.0
+        return res
+    index = index if index is not None else cardindex.get()
+    if index is None or ocr.field_reader() is None:
+        return _identify_online(store, card_bgr, res, seen)
+    own = [card_from_row(r) for r in store.all_custom()]
+    idx = index.with_extra(own)
+
+    t0 = time.perf_counter()
+    fields, upright = ocr.read_fields(card_bgr)
+    res.ocr = dict(name=fields["name"], raw_name=fields["raw_name"], hp=fields["hp"],
+                   number=fields["number"], set_total=fields["total"],
+                   flipped=fields["flipped"], dex=fields["dex"],
+                   full_text=" ".join(fields["text"].split())[:300])
+    scores = idx.text_scores(fields)
+    for d, c in seen:  # cards you scanned before that look alike
+        i = idx.ids.get(c["id"])
+        if i is not None:
+            scores[i] += cardindex.W_PICTURE * max(0.0, (cardindex.PICTURE_FAR - d) /
+                                                   (cardindex.PICTURE_FAR - cardindex.PICTURE_NEAR))
+    ranked = cardindex.rank(scores)
+    res.method = "text"
+    res.timing = {"text": time.perf_counter() - t0}
+    verified = False
+    if not _confident(ranked):
+        t1 = time.perf_counter()
+        if hashmatch.available() and idx.has_pictures():
+            scores = scores + idx.picture_scores(*hashmatch.hash_image(upright))
+            ranked = cardindex.rank(scores)
+            res.method = "text+picture"
+        if not _confident(ranked):
+            ranked, verified = _verify_pictures(idx, upright, ranked)
+            if verified:
+                res.method += "+verified"
+        res.timing["picture"] = time.perf_counter() - t1
+    i, points, conf = ranked[0]
+    res.confidence = conf
+    if points <= 0:
+        res.note = "Couldn't read this card"
+        return res
+    res.card = _full_card(store, idx, i)
+    res.sure = verified or _confident(ranked)
+    res.alternatives = [idx.card(j) if not idx.rows[j]["id"].startswith(CUSTOM_PREFIX)
+                        else card_from_row(store.get_card(idx.rows[j]["id"]))
+                        for j, p, _ in ranked[1:6] if p > 0]
+    if not res.sure and not res.card["id"].startswith(CUSTOM_PREFIX):
+        res.note = _mismatch_note(res.card, fields["number"], fields["total"])
+    return res
+
+
+def _confident(ranked):
+    i, points, conf = ranked[0]
+    return conf >= config.SURE_CONFIDENCE and points >= MIN_SURE_POINTS
+
+
+def _verify_pictures(idx, upright, ranked, n=3):
+    """Match keypoints against the official images of the best few candidates.
+    The one that clearly wins (enough agreeing points, twice the runner-up) is certain."""
+    from concurrent.futures import ThreadPoolExecutor
+    cands = [r for r in ranked[:n] if r[1] > 0
+             and not idx.rows[r[0]]["id"].startswith(CUSTOM_PREFIX)]
+    if not cands:
+        return ranked, False
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        paths = list(pool.map(lambda r: api.card_image(idx.card(r[0])), cands))
+    inl = []
+    for r, path in zip(cands, paths):
+        ref = cv2.imread(str(path)) if path else None
+        inl.append(hashmatch.orb_inliers(upright, ref) if ref is not None else 0)
+    order = sorted(range(len(cands)), key=lambda k: -inl[k])
+    best = order[0]
+    second = inl[order[1]] if len(order) > 1 else 0
+    if inl[best] >= config.ORB_MIN_INLIERS and inl[best] >= 2 * max(1, second):
+        win = cands[best]
+        return [win] + [r for r in ranked if r is not win], True
+    return ranked, False
+
+
+def _full_card(store, idx, i):
+    """Full card with prices when online; the index's own row when not."""
+    cid = idx.rows[i]["id"]
+    if cid.startswith(CUSTOM_PREFIX):
+        return card_from_row(store.get_card(cid))
+    try:
+        return api.get_card(cid)
+    except api.Offline:
+        row = store.get_card(cid)
+        return card_from_row(row) if row else idx.card(i)
+
+
+def _identify_online(store, card_bgr, res, seen):
+    """Old path, used until the card index has been built (needs TCGdex online).
+
+    Name + collector number are the key.
 
     0. Cards you've scanned before: a near-identical fingerprint is an instant,
        offline match.
@@ -151,13 +266,6 @@ def identify(store, card_bgr):
     res.sure says whether the pick is solid; when it isn't, res.alternatives holds
     the other likely cards so you can choose.
     """
-    res = Result()
-    seen = seen_matches(store, card_bgr)
-    if seen and seen[0][0] <= config.SEEN_SURE_DISTANCE:
-        res.card, res.method, res.sure = seen[0][1], "seen", True
-        res.note = ""
-        res.alternatives = [c for _, c in seen[1:]]
-        return res
     near = [c for _, c in seen]
 
     cands = []

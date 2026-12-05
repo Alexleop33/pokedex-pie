@@ -6,6 +6,8 @@
   python -m pokedex.app edit ROW --qty 2 --condition LP --notes "binder p3"
   python -m pokedex.app delete ROW
   python -m pokedex.app index-set sv03.5     # pre-hash a set for the fallback
+  python -m pokedex.app build-index [--images]   # local index of every card (scanner)
+  python -m pokedex.app ocr-check            # which OCR engine runs + its memory use
 """
 import argparse
 import time
@@ -121,6 +123,40 @@ def cmd_index_set(args):
             print("skip", c["id"], e)
 
 
+def cmd_build_index(args):
+    from . import cardindex
+    cardindex.build(images=args.images, workers=args.workers)
+
+
+def cmd_ocr_check(_):
+    """Load the field reader, read a dummy card a few times, report memory (Pi check)."""
+    import numpy as np
+    from . import ocr
+
+    def rss():
+        try:
+            for line in open("/proc/self/status"):
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+        except OSError:
+            return None
+    before = rss()
+    t = time.time()
+    r = ocr.field_reader()
+    print(f"engine: {r.name if r else 'none'}  load {time.time() - t:.1f}s")
+    card = np.full((config.CARD_H, config.CARD_W, 3), 230, np.uint8)
+    cv2.putText(card, "Wooloo", (40, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 0, 0), 3)
+    cv2.putText(card, "60 HP", (420, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 0), 2)
+    cv2.putText(card, "015/015", (30, 850), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2)
+    for _ in range(3):
+        t = time.time()
+        f, _img = ocr.read_fields(card, r, full_text=False)
+    print(f"read: name={f['name']!r} hp={f['hp']} number={f['number']}/{f['total']}"
+          f"  {time.time() - t:.2f}s per card")
+    if before is not None:
+        print(f"memory: {before} MB before, {rss()} MB after (Pi Zero 2 W has ~420 MB free)")
+
+
 def main():
     p = argparse.ArgumentParser(prog="pokedex")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -132,6 +168,9 @@ def main():
     e.set_defaults(fn=cmd_edit)
     d = sub.add_parser("delete"); d.add_argument("row", type=int); d.set_defaults(fn=cmd_delete)
     i = sub.add_parser("index-set"); i.add_argument("set_id"); i.set_defaults(fn=cmd_index_set)
+    b = sub.add_parser("build-index"); b.add_argument("--images", action="store_true")
+    b.add_argument("--workers", type=int, default=8); b.set_defaults(fn=cmd_build_index)
+    sub.add_parser("ocr-check").set_defaults(fn=cmd_ocr_check)
     args = p.parse_args()
     args.fn(args)
 

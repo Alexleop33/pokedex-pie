@@ -77,6 +77,23 @@ class Store:
             "SELECT * FROM cards WHERE id LIKE 'my-%' AND name LIKE ? COLLATE NOCASE",
             (f"%{name}%",)).fetchall()
 
+    def all_custom(self):
+        """Every card you added yourself."""
+        return self.db.execute("SELECT * FROM cards WHERE id LIKE 'my-%'").fetchall()
+
+    def add_custom(self, name, number, set_total="", set_name="", hp=None):
+        """Save a card the database doesn't have (new promo, misprint...). Returns its dict."""
+        import re
+        slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "card"
+        num = re.sub(r"[^A-Za-z0-9]", "", number or "") or "0"
+        cid = f"my-{slug}-{num}-{int(time.time())}"
+        c = {"id": cid, "name": name.strip(), "number": num,
+             "set": {"id": "my", "name": set_name.strip() or "My cards",
+                     "printedTotal": re.sub(r"[^A-Za-z0-9]", "", set_total or "")},
+             "hp": hp, "attacks": [], "types": [], "images": {}, "prices": {}}
+        self.upsert_card(c)
+        return c
+
     # --- collection ----------------------------------------------------------
     def owned(self, card_id):
         return self.db.execute("SELECT * FROM collection WHERE card_id=?",

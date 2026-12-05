@@ -5,3 +5,6 @@ pillow
 requests
 imagehash
 pytest
+rapidfuzz
+onnxruntime
+# PaddleOCR recogniser model only (install with --no-deps): rapidocr_onnxruntime==1.2.3

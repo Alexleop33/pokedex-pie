@@ -25,7 +25,6 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
 import cv2  # noqa: E402
 import pygame  # noqa: E402
-import requests  # noqa: E402
 
 from . import api, camera, card as cardmod, config, hashmatch, identify, speech  # noqa: E402
 from .store import Store  # noqa: E402
@@ -285,6 +284,8 @@ class App:
         self.rows_cache = None
         self.last_scan = None
         self.kb = None                # Keyboard while one is open
+        self.pick = None              # picker: dict(res, card_bgr, options, thumbs, scan)
+        self.add_form = {}            # "add my own card" fields
         self.query = ""               # collection filter
         self.net_query = ""           # online search text
         self.net_results = []
@@ -300,6 +301,7 @@ class App:
         self.armed = True             # fires once, re-arms after the card leaves
         self.missing = 0
         self.frame_no = 0
+        self.best_sharp = 0.0         # sharpest preview while the card is held still
 
     # --- workers ---------------------------------------------------------------
     def run_job(self, status, fn, *args):
@@ -334,48 +336,91 @@ class App:
         x1, y1 = int((g.right + ox) / scale), int((g.bottom + oy) / scale)
         return cv2.resize(frame[max(0, y0):y1, max(0, x0):x1], (config.CARD_W, config.CARD_H))
 
+    @classmethod
+    def guide_box(cls, shape):
+        """The on-screen guide in frame pixels: (x0, y0, x1, y1)."""
+        h, w = shape[:2]
+        scale = max(W / w, H / h)
+        ox, oy = (w * scale - W) / 2, (h * scale - H) / 2
+        g = cls.guide_rect()
+        return ((g.left + ox) / scale, (g.top + oy) / scale,
+                (g.right + ox) / scale, (g.bottom + oy) / scale)
+
     def scan_crops(self, frame):
-        """Card crops to try, best guess first: the detected outline, the same outline
-        grown a little (the detector sometimes stops short of the name bar), then
-        whatever is inside the on-screen guide."""
-        q = cardmod.find_card(frame)
+        """Card crops to try, best guess first: the card outline that best fits the
+        on-screen guide, then whatever is inside the guide."""
+        h, w = frame.shape[:2]
+        if 0.6 < w / h < 0.8 and cardmod.find_card(frame) is None:
+            yield cv2.resize(frame, (config.CARD_W, config.CARD_H)), "photo"  # a straight card photo
+            return
+        q = cardmod.find_card(frame, prefer=self.guide_box(frame.shape))
         if q is not None:
             yield cardmod.warp_card(frame, q), "outline"
-            c = q.mean(0)
-            yield cardmod.warp_card(frame, (c + (q - c) * 1.12).astype("float32")), "outline+"
-        h, w = frame.shape[:2]
-        if 0.6 < w / h < 0.8:  # already a straight card photo (e.g. a test image)
-            yield cv2.resize(frame, (config.CARD_W, config.CARD_H)), "photo"
-        else:
-            yield self.guide_crop(frame), "guide"
+        yield self.guide_crop(frame), "guide"
 
     def job_scan(self, frame):
         store = Store()  # sqlite connections are per thread
         # identify() reads the card both ways up itself, so no separate flip retry
+        best = None
         for card_bgr, how in self.scan_crops(frame):
             res = identify.identify(store, card_bgr)
-            if res.ok:
+            print(f"[scan] crop={how} method={res.method} sure={res.sure} "
+                  f"conf={res.confidence:.2f} card={(res.card or {}).get('id')} "
+                  f"ocr={res.ocr.get('name')!r}/{res.ocr.get('hp')}/{res.ocr.get('number')} "
+                  f"t={ {k: round(v, 2) for k, v in res.timing.items()} }")
+            if best is None or (res.ok, res.sure, res.confidence) > \
+                    (best[0].ok, best[0].sure, best[0].confidence):
+                best = (res, card_bgr, how)
+            if res.sure:
                 break
+        res, card_bgr, how = best
         if not res.ok:
             self.save_debug(frame, card_bgr, how, res)
             name = res.ocr.get("raw_name", "").strip()
-            hint = " Line it up in the box, or tap TYPE NAME."
-            return ("fail", ("Couldn't read the card" + (f" (saw '{name}')" if name else "")
-                             + "." + hint))
-        c = res.card
-        if "prices" in c:
+            return ("pick", res, card_bgr, [],
+                    "Couldn't read the card" + (f" (saw '{name}')" if name else "") +
+                    ". Scan again, or add it yourself.")
+        if not res.sure:  # let you choose: best guesses, or add your own card
+            self.save_debug(frame, card_bgr, how, res, prefix="unsure")
+            options = [res.card] + [c for c in res.alternatives if c["id"] != res.card["id"]]
+            options = options[:4]
+            for c in options:  # fetch the art now so the picker shows pictures
+                c["_img"] = api.card_image(c) if c.get("images") else None
+            return ("pick", res, card_bgr, options, "Which card is it?")
+        self.save_debug(frame, card_bgr, how, res, prefix="last")
+        return self.finish_scan(store, res.card, card_bgr, res.note)
+
+    def finish_scan(self, store, c, card_bgr, note=""):
+        """Save the identified card to the collection and show it."""
+        if "prices" in c and c["prices"]:
             store.upsert_card(c)
             store.save_price(c["id"], c["prices"])
+        elif store.get_card(c["id"]) is None:
+            store.upsert_card(c)
         config.IMAGE_DIR.mkdir(parents=True, exist_ok=True)
         scan_path = config.IMAGE_DIR / f"{c['id']}_{int(time.time())}.jpg"
         cv2.imwrite(str(scan_path), card_bgr)
         is_new = store.add_to_collection(c["id"], str(scan_path))
-        if hashmatch.available():
+        if hashmatch.available():  # next time this card is recognised instantly
             store.save_hash(c["id"], *hashmatch.hash_image(card_bgr))
         speech.announce_card(c, api.headline_price(c.get("prices")), is_new)
-        self.save_debug(frame, card_bgr, how, res, prefix="last")
-        c = dict(c, _note=res.note or "")
+        c = dict(c, _note=note or "")
         return ("card", c, is_new, self._card_image_path(c, scan_path))
+
+    def job_pick(self, c, card_bgr):
+        """You picked a card in the picker: load its full details (prices) and save it."""
+        store = Store()
+        if not c["id"].startswith(identify.CUSTOM_PREFIX):
+            try:
+                c = api.get_card(c["id"])
+            except api.Offline:
+                pass
+        return self.finish_scan(store, {k: v for k, v in c.items() if k != "_img"}, card_bgr)
+
+    def job_add_own(self, form, card_bgr):
+        store = Store()
+        c = store.add_custom(form["name"], form["number"], form["total"], form["set"])
+        return self.finish_scan(store, c, card_bgr)
 
     @staticmethod
     def save_debug(frame, card_bgr, how, res, prefix="fail"):
@@ -392,20 +437,7 @@ class App:
 
     def _card_image_path(self, c, fallback=None):
         """Official card art (cached on disk), else our own scan."""
-        cache = config.DATA_DIR / "img" / f"{c['id']}.jpg"
-        if cache.exists():
-            return cache
-        url = (c.get("images") or {}).get("small")
-        if url:
-            try:
-                r = requests.get(url, timeout=10)
-                r.raise_for_status()
-                cache.parent.mkdir(parents=True, exist_ok=True)
-                cache.write_bytes(r.content)
-                return cache
-            except requests.RequestException:
-                pass
-        return fallback
+        return api.card_image(c) or fallback
 
     def job_open_card(self, card_id):
         """Open any card: from the local cache, else fetched from TCGdex."""
@@ -445,6 +477,10 @@ class App:
             return
         if payload[0] == "fail":
             self.message = payload[1]
+            return
+        if payload[0] == "pick":
+            _, res, card_bgr, options, msg = payload
+            self.open_picker(res, card_bgr, options, msg)
             return
         if payload[0] == "net":
             _, self.net_results, self.net_note = payload
@@ -554,6 +590,14 @@ class App:
             else:
                 bs = [B("ADD", lambda: self.change_qty(+1), GREEN, GREEN_DARK, 58)]
             bs.append(self.back_button(self.back_to))
+        elif self.state == "pick":
+            bs = [B("ADD MY OWN", self.open_add_form, YELLOW, YELLOW_DARK, 64, BLACK, size=20),
+                  B("SCAN AGAIN", lambda: self.goto("scan"), GREEN, GREEN_DARK, 64, size=20),
+                  B("TYPE NAME", self.type_name, BLUE, BLUE_DARK, 64, size=20),
+                  self.back_button("home")]
+        elif self.state == "addcard":
+            bs = [B("SAVE", self.save_add_form, GREEN, GREEN_DARK),
+                  self.back_button("pick")]
         elif self.state == "search":
             bs = [B("TYPE", lambda: self.open_kb("collection" if self.search_mode == "mine"
                                                  else "net")),
@@ -593,6 +637,17 @@ class App:
                     self.run_job("Searching…", self.job_net_search, v)
             self.kb = Keyboard("Search all cards", self.net_query,
                                lambda v: setattr(self, "net_query", v), done)
+        elif purpose.startswith("add:"):
+            key = purpose[4:]
+            titles = {"name": "Card name (e.g. Wooloo)", "number": "Collector number (e.g. 015)",
+                      "total": "Set total, after the / (e.g. 015)",
+                      "set": "Set name (optional, e.g. McDonald's 2026)"}
+
+            def change(v):
+                self.add_form[key] = v
+
+            self.kb = Keyboard(titles[key], self.add_form.get(key, ""), change,
+                               lambda v: self.close_kb(), max_len=40)
         elif purpose == "note":
             def done(v):
                 row = self.store.owned(self.card["id"])
@@ -709,6 +764,40 @@ class App:
         self.goto("search")
         self.open_kb("net")
 
+    # --- picker + add my own card ----------------------------------------------------
+    def open_picker(self, res, card_bgr, options, msg):
+        thumbs = []
+        for c in options:
+            img = None
+            if c.get("_img"):
+                try:
+                    img = pygame.image.load(str(c["_img"])).convert()
+                except pygame.error:
+                    img = None
+            thumbs.append(img)
+        rgb = cv2.cvtColor(cv2.resize(card_bgr, (126, 176)), cv2.COLOR_BGR2RGB)
+        scan = pygame.image.frombuffer(rgb.tobytes(), (126, 176), "RGB").copy()
+        self.pick = dict(res=res, card_bgr=card_bgr, options=options, thumbs=thumbs,
+                         scan=scan, msg=msg)
+        o = res.ocr or {}
+        self.add_form = {"name": o.get("name") or "", "number": o.get("number") or "",
+                         "total": o.get("set_total") or "", "set": ""}
+        self.goto("pick")
+
+    def choose(self, i):
+        c = self.pick["options"][i]
+        self.run_job("Saving…", self.job_pick, c, self.pick["card_bgr"])
+
+    def open_add_form(self):
+        self.goto("addcard")
+
+    def save_add_form(self):
+        f = {k: (v or "").strip() for k, v in self.add_form.items()}
+        if not f.get("name") or not f.get("number"):
+            self.message = "Name and number are needed"
+            return
+        self.run_job("Saving…", self.job_add_own, f, self.pick["card_bgr"])
+
     def toggle_auto(self):
         self.auto = not self.auto
         self.reset_auto()
@@ -719,7 +808,9 @@ class App:
         if self.frame_no % 2:        # every other frame is plenty and saves CPU
             return
         small = cv2.resize(frame, (W // 2, H // 2), interpolation=cv2.INTER_AREA)
-        c = cardmod.find_card(small, min_area_frac=0.12)
+        g = self.guide_rect()
+        c = cardmod.find_card(small, min_area_frac=0.12,
+                              prefer=(g.left / 2, g.top / 2, g.right / 2, g.bottom / 2))
         if c is None:
             self.quad, self.steady = None, 0
             self.missing += 1
@@ -728,12 +819,20 @@ class App:
             return
         self.missing = 0
         quad = c * 2
-        if self.quad is not None and                 float(abs(quad - self.quad).max()) < config.AUTO_MOVE_PX:
+        if self.quad is not None and float(abs(quad - self.quad).max()) < config.AUTO_MOVE_PX:
             self.steady += 1
         else:
-            self.steady = 0
+            self.steady, self.best_sharp = 0, 0.0
         self.quad = quad
-        if self.auto and self.armed and self.steady >= config.AUTO_STEADY_FRAMES                 and not self.busy:
+        # Wait for focus: only fire on a frame nearly as sharp as the sharpest seen
+        # while the card has been held still.
+        x0, y0 = c.min(0).astype(int).clip(0)
+        x1, y1 = c.max(0).astype(int)
+        sharp = cardmod.sharpness(small[y0:y1, x0:x1]) if x1 > x0 + 8 and y1 > y0 + 8 else 0
+        self.best_sharp = max(getattr(self, "best_sharp", 0.0), sharp)
+        sharp_enough = sharp >= config.AUTO_SHARP_FRAC * self.best_sharp
+        if self.auto and self.armed and self.steady >= config.AUTO_STEADY_FRAMES \
+                and sharp_enough and not self.busy:
             self.armed, self.steady = False, 0
             self.capture()
 
@@ -1167,6 +1266,72 @@ class App:
              "owned" if self.store.owned(c["id"]) else "", GREEN, ("net", c["id"]))
             for c in self.net_results], empty)
 
+    def draw_pick(self):
+        """Which card is it? Your scan on the left, the best guesses as tappable cards."""
+        s, v, pk = self.surf, VIEW, self.pick
+        self.list_hits = []
+        text(s, pk["msg"], (v.x + 14, v.y + 10), 22, TEXT, max_w=v.w - 28)
+        top = v.y + 48
+        s.blit(pk["scan"], (v.x + 12, top))
+        text(s, "Your scan", (v.x + 12 + 63, top + 182), 14, TEXT_DIM, "midtop")
+        opts = pk["options"]
+        if not opts:
+            text(s, "No close matches.", (v.x + 160, top + 60), 20, TEXT_DIM)
+            text(s, "Tap ADD MY OWN to save it yourself.", (v.x + 160, top + 90), 18, TEXT_DIM)
+            return
+        x0, gap = v.x + 160, 10
+        tw = (v.right - 10 - x0 - gap * 3) // 4
+        th = int(tw * 88 / 63)
+        for i, c in enumerate(opts):
+            r = pygame.Rect(x0 + i * (tw + gap), top, tw, th)
+            img = pk["thumbs"][i]
+            if img:
+                key = ("pick", c["id"], r.size)
+                cache = getattr(self, "_scaled", {})
+                if key not in cache:
+                    cache[key] = pygame.transform.smoothscale(img, r.size)
+                    self._scaled = cache
+                s.blit(cache[key], r)
+            else:
+                pygame.draw.rect(s, SCREEN_GRID, r, border_radius=8)
+                text(s, c.get("name", "?"), r.center, 15, TEXT, "center", r.w - 8)
+            pygame.draw.rect(s, YELLOW if i == 0 else SCREEN_LINE, r, 3, border_radius=8)
+            st = c.get("set") or {}
+            text(s, c.get("name", "?"), (r.centerx, r.bottom + 6), 15, TEXT, "midtop", tw + gap)
+            num = f"#{c.get('number', '?')}/{st.get('printedTotal') or '?'}"
+            text(s, num, (r.centerx, r.bottom + 26), 13, TEXT_DIM, "midtop", tw + gap)
+            text(s, st.get("name") or "", (r.centerx, r.bottom + 44), 12, TEXT_DIM, "midtop",
+                 tw + gap)
+            self.list_hits.append((r.inflate(0, 60).move(0, 30), ("pick", i)))
+        text(s, "Tap the right card, or ADD MY OWN if it isn't here.",
+             (v.centerx, v.bottom - 22), 15, TEXT_DIM, "center", v.w - 20)
+
+    ADD_FIELDS = [("name", "Name"), ("number", "Number"), ("total", "Set total"),
+                  ("set", "Set name")]
+
+    def draw_addcard(self):
+        """Add my own card: fields filled in from what the scan read; tap one to edit."""
+        s, v = self.surf, VIEW
+        text(s, "Add my own card", (v.x + 14, v.y + 10), 24, TEXT)
+        text(s, "For cards the database doesn't have yet.", (v.x + 14, v.y + 42), 15,
+             TEXT_DIM)
+        if self.pick:
+            s.blit(self.pick["scan"], (v.right - 140, v.y + 70))
+        y = v.y + 76
+        for key, label in self.ADD_FIELDS:
+            text(s, label, (v.x + 14, y + 22), 17, TEXT_DIM, "midleft")
+            box = pygame.Rect(v.x + 120, y, v.w - 290, 44)
+            pygame.draw.rect(s, WHITE, box, border_radius=10)
+            pygame.draw.rect(s, BLUE, box, 2, border_radius=10)
+            val = self.add_form.get(key, "")
+            hint = "optional" if key == "set" else "tap to type"
+            text(s, val or hint, (box.x + 12, box.centery), 19, BLACK if val else KEY_DARK,
+                 "midleft", box.w - 20)
+            self.field_hits["add:" + key] = box
+            y += 56
+        text(s, "Number and total: as printed, e.g. 015 / 015", (v.x + 14, v.bottom - 22), 14,
+             TEXT_DIM, "midleft")
+
     def draw_note_editor(self):
         s, v = self.surf, KB_VIEW
         text(s, self.kb.title, (v.x + 12, v.y + 10), 18, TEXT_DIM, max_w=v.w - 24)
@@ -1174,7 +1339,8 @@ class App:
         pygame.draw.rect(s, WHITE, box, border_radius=10)
         pygame.draw.rect(s, BLUE, box, 3, border_radius=10)
         val = self.kb.value or ""
-        r = text(s, val or "Condition, binder page, trade notes…", (box.x + 14, box.centery),
+        hint = "Type here" if self.state == "addcard" else "Condition, binder page, trade notes…"
+        r = text(s, val or hint, (box.x + 14, box.centery),
                  20, BLACK if val else KEY_DARK, "midleft", box.w - 30)
         if (pygame.time.get_ticks() // 500) % 2:
             x = r.right + 2 if val else box.x + 14
@@ -1245,7 +1411,7 @@ class App:
             return
         self.draw_background()
         if self.kb:
-            if self.state == "card":
+            if self.state in ("card", "addcard"):
                 self.draw_note_editor()
             elif self.state == "search":
                 self.draw_search_page()
@@ -1254,7 +1420,8 @@ class App:
             self.kb.draw(self.surf)
         else:
             {"home": self.draw_home, "scan": self.draw_scan, "card": self.draw_card,
-             "collection": self.draw_collection, "search": self.draw_search_page}[self.state]()
+             "collection": self.draw_collection, "search": self.draw_search_page,
+             "pick": self.draw_pick, "addcard": self.draw_addcard}[self.state]()
         self.draw_overlay()
         for b in buttons:
             b.draw(self.surf)
@@ -1367,6 +1534,9 @@ class App:
         for rect, (kind, card_id) in self.list_hits:
             if rect.collidepoint(pos) and (self.state == "binder"
                                            or self.view().collidepoint(pos)):
+                if kind == "pick":
+                    self.choose(card_id)
+                    return
                 self.close_kb()
                 self.run_job("Loading…", self.job_open_card, card_id)
                 return

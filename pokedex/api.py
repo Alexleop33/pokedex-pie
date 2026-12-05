@@ -81,6 +81,24 @@ def _is_physical(brief):
     return "/tcgp/" not in (brief.get("image") or "")
 
 
+def card_image(c):
+    """Official card art, downloaded once into data/img/. Path, or None if unavailable."""
+    cache = config.DATA_DIR / "img" / f"{c['id']}.jpg"
+    if cache.exists():
+        return cache
+    url = (c.get("images") or {}).get("small")
+    if not url:
+        return None
+    try:
+        r = _session.get(url, timeout=10)
+        r.raise_for_status()
+    except requests.RequestException:
+        return None
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_bytes(r.content)
+    return cache
+
+
 def get_card(card_id):
     return normalize(_get(f"/cards/{card_id}"))
 
