@@ -157,3 +157,37 @@ def test_find_card_prefers_the_guide():
     cv2.fillPoly(frame, [card], (230, 230, 230))
     q = cardmod.find_card(frame, prefer=(560, 100, 940, 620))
     assert q is not None and q[:, 0].min() > 550
+
+
+def test_paddle_model_lookup_does_not_import_package():
+    import sys
+    from pokedex import ocr
+    sys.modules.pop("rapidocr_onnxruntime", None)
+    try:
+        ocr._model_path("rec")
+    except RuntimeError:
+        return  # not installed here: nothing more to check
+    assert "rapidocr_onnxruntime" not in sys.modules
+
+
+def test_number_from_detected_lines():
+    import numpy as np
+    from pokedex import ocr
+
+    class Finder:
+        def lines(self, img):
+            return [np.zeros((10, 30, 3), np.uint8)] * 2
+
+    class Reader(ocr.PaddleReader):
+        def __init__(self):
+            pass
+
+        def read(self, crops):
+            return ["Illus. Ken Sugimori", "025/165"][:len(crops)]
+
+    old = ocr._finder
+    ocr._finder = Finder()
+    try:
+        assert ocr._number_from_lines(np.zeros((400, 280, 3), np.uint8), Reader()) == ("25", "165")
+    finally:
+        ocr._finder = old

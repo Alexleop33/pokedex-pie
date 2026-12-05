@@ -36,6 +36,8 @@ FIELD_BOXES = {
     "numL": (0.02, 0.925, 0.45, 0.985),    # collector number, Scarlet & Violet and later
     "numR": (0.55, 0.925, 0.98, 0.985),    # collector number, older sets
 }
+# Bottom strip searched with the text-line detector when the number boxes miss.
+NUMBER_STRIP = (0.0, 0.88, 1.0, 1.0)
 
 # --- Multi-check scanner ------------------------------------------------------
 # Local index of every card (name, number, set total, HP, attacks, image hashes).
