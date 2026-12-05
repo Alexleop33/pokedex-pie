@@ -115,9 +115,13 @@ def bevel(surf, rect, color, dark, pressed=False, radius=16, fg=WHITE, label=Non
     pygame.draw.rect(surf, BLACK, rect.move(0, 7), border_radius=radius)
     pygame.draw.rect(surf, dark, rect.move(0, 5), border_radius=radius)
     pygame.draw.rect(surf, color, face, border_radius=radius)
-    hi = face.inflate(-14, 0)
-    hi.height, hi.y = 4, face.y + 5
-    pygame.draw.rect(surf, tuple(min(255, c + 40) for c in color), hi, border_radius=2)
+    if radius < rect.h // 2:  # top shine on rounded-rect buttons only
+        hi = face.inflate(-14, 0)
+        hi.height, hi.y = 4, face.y + 5
+        pygame.draw.rect(surf, tuple(min(255, c + 40) for c in color), hi, border_radius=2)
+    else:
+        pygame.draw.circle(surf, tuple(min(255, c + 50) for c in color),
+                           (face.x + rect.w // 3, face.y + rect.h // 3), rect.h // 8)
     pygame.draw.rect(surf, BLACK, face, 3, border_radius=radius)
     if label:
         while size > 12 and font(size).size(label)[0] > rect.w - 20:
@@ -126,14 +130,18 @@ def bevel(surf, rect, color, dark, pressed=False, radius=16, fg=WHITE, label=Non
 
 
 class Button:
-    def __init__(self, label, action, color=BLUE, dark=BLUE_DARK, h=70, fg=WHITE):
+    def __init__(self, label, action, color=BLUE, dark=BLUE_DARK, h=70, fg=WHITE,
+                 w=SIDE_W, radius=16, size=24):
         self.label, self.action, self.color, self.dark, self.h, self.fg = \
             label, action, color, dark, h, fg
-        self.rect = pygame.Rect(0, 0, SIDE_W, h)
+        self.rect = pygame.Rect(0, 0, w, h)
+        self.radius, self.size = radius, size
         self.pressed = False
+        self.placed = False   # True when buttons() set its position itself
 
     def draw(self, surf):
-        bevel(surf, self.rect, self.color, self.dark, self.pressed, fg=self.fg, label=self.label)
+        bevel(surf, self.rect, self.color, self.dark, self.pressed, self.radius, self.fg,
+              self.label, self.size)
 
 
 class Keyboard:
@@ -394,6 +402,21 @@ class App:
                   B("COLLECTION", lambda: self.goto("collection"), YELLOW, YELLOW_DARK, fg=BLACK)]
             if not IS_PI:
                 bs.append(B("QUIT", self.quit, ORANGE, ORANGE_DARK))
+        elif self.state == "scan" and self.cam:
+            # live feed fills the screen; controls float on top of it
+            shutter = B("SCAN", self.capture, RED, RED_DARK, 96, w=96, radius=48, size=22)
+            shutter.rect.center = (W - 70, H // 2)
+            back = B("BACK", lambda: self.goto("home"), ORANGE, ORANGE_DARK, 48, w=120,
+                     radius=24, size=20)
+            back.rect.topleft = (14, 14)
+            bs = [shutter, back]
+            if not IS_PI:
+                load = B("LOAD IMAGE", self.load_image, YELLOW, YELLOW_DARK, 48, BLACK,
+                         w=160, radius=24, size=18)
+                load.rect.bottomleft = (14, H - 20)
+                bs.append(load)
+            for b in bs:
+                b.placed = True
         elif self.state == "scan":
             bs = [B("CAPTURE", self.capture, GREEN, GREEN_DARK)]
             if not IS_PI:
@@ -419,8 +442,9 @@ class App:
         gap = 12 if len(bs) > 4 else 16
         y = 96
         for b in bs:
-            b.rect.topleft = (SIDE_X, y)
-            y += b.h + gap
+            if not b.placed:
+                b.rect.topleft = (SIDE_X, y)
+                y += b.h + gap
         return bs
 
     # --- keyboard ----------------------------------------------------------------
@@ -460,10 +484,15 @@ class App:
         if not self.cam:
             self.message = "No camera connected"
             return
-        frame = self.cam.frame()
-        if frame is not None:
-            self.message = ""
-            self.run_job("Reading card…", self.job_scan, frame)
+        self.message = ""
+        cam = self.cam
+
+        def grab_and_scan():
+            frame = cam.frame()
+            if frame is None:
+                return ("fail", "Camera gave no picture")
+            return self.job_scan(frame)
+        self.run_job("Focusing…", grab_and_scan)
 
     def load_image(self):
         try:
@@ -547,11 +576,13 @@ class App:
         frame = self.cam.preview()
         if frame is None:
             return
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        h, w = rgb.shape[:2]
-        scale = min(VIEW.w / w, VIEW.h / h)
-        rgb = cv2.resize(rgb, (int(w * scale), int(h * scale)))
-        self.preview = pygame.image.frombuffer(rgb.tobytes(), rgb.shape[1::-1], "RGB")
+        h, w = frame.shape[:2]
+        scale = max(W / w, H / h)  # cover the screen, crop the overflow
+        frame = cv2.resize(frame, (max(W, round(w * scale)), max(H, round(h * scale))),
+                           interpolation=cv2.INTER_LINEAR)
+        y0, x0 = (frame.shape[0] - H) // 2, (frame.shape[1] - W) // 2
+        rgb = cv2.cvtColor(frame[y0:y0 + H, x0:x0 + W], cv2.COLOR_BGR2RGB)
+        self.preview = pygame.image.frombuffer(rgb.tobytes(), (W, H), "RGB")
 
     # --- drawing ---------------------------------------------------------------
     def view(self):
@@ -693,15 +724,45 @@ class App:
             text(s, f"Last scan: {self.last_scan}", (v.centerx, v.bottom - 36), 17, TEXT_DIM,
                  "midtop", v.w - 40)
 
+    def full_scan(self):
+        return self.state == "scan" and self.cam is not None and not self.kb
+
+    def draw_scan_full(self):
+        """Live camera feed edge to edge, with a card guide and floating controls."""
+        s = self.surf
+        if self.preview:
+            s.blit(self.preview, (0, 0))
+        else:
+            s.fill(BLACK)
+            text(s, "Starting camera…", (W // 2, H // 2), 24, TEXT, "center")
+        gh = H - 60  # card-shaped guide (63:88) to line the card up with
+        guide = pygame.Rect(0, 0, int(gh * 63 / 88), gh)
+        guide.center = (W // 2, H // 2)
+        if getattr(self, "_shade", None) is None:  # built once: alpha fills are slow on the Pi
+            self._shade = pygame.Surface((W, H), pygame.SRCALPHA)
+            self._shade.fill((0, 0, 0, 110))
+            pygame.draw.rect(self._shade, (0, 0, 0, 0), guide, border_radius=14)
+        s.blit(self._shade, (0, 0))
+        pygame.draw.rect(s, WHITE, guide, 3, border_radius=14)
+        for cx, cy, dx, dy in ((guide.left, guide.top, 1, 1), (guide.right, guide.top, -1, 1),
+                               (guide.left, guide.bottom, 1, -1),
+                               (guide.right, guide.bottom, -1, -1)):
+            pygame.draw.line(s, YELLOW, (cx, cy), (cx + 34 * dx, cy), 6)
+            pygame.draw.line(s, YELLOW, (cx, cy), (cx, cy + 34 * dy), 6)
+        hint = pygame.Rect(0, 0, 300, 34)
+        hint.midbottom = (W // 2, H - 4)
+        pygame.draw.rect(s, BLACK, hint, border_radius=17)
+        text(s, "Fit the card in the frame", hint.center, 16, TEXT, "center")
+        # small lens badge so it still reads as the Pokédex
+        pygame.draw.circle(s, WHITE, (W - 40, 40), 22)
+        pygame.draw.circle(s, LENS_DARK, (W - 40, 40), 17)
+        pygame.draw.circle(s, BLUE if (pygame.time.get_ticks() // 500) % 2 else LENS,
+                           (W - 40, 40), 13)
+        pygame.draw.circle(s, BLACK, (W - 40, 40), 22, 2)
+
     def draw_scan(self):
         s, v = self.surf, VIEW
-        if self.preview:
-            s.blit(self.preview, self.preview.get_rect(center=v.center))
-            gh = v.h - 40  # card-shaped guide (63:88) to line the card up with
-            guide = pygame.Rect(0, 0, int(gh * 63 / 88), gh)
-            guide.center = v.center
-            pygame.draw.rect(s, YELLOW, guide, 2, border_radius=8)
-        elif self.cam_tried and not self.cam:
+        if self.cam_tried and not self.cam:
             text(s, "Camera not connected", (v.centerx, v.centery - 30), 28, TEXT, "center")
             hint = "Plug in the Camera Module 3" if IS_PI else "Use LOAD IMAGE to test with a photo"
             text(s, hint, (v.centerx, v.centery + 14), 18, TEXT_DIM, "center")
@@ -788,7 +849,7 @@ class App:
             pygame.draw.line(s, BLACK, (x, box.y + 14), (x, box.bottom - 14), 2)
 
     def draw_overlay(self):
-        s, v = self.surf, self.view()
+        s, v = self.surf, (pygame.Rect(0, 0, W, H) if self.full_scan() else self.view())
         if self.busy:
             box = pygame.Rect(0, 0, 360, 84)
             box.center = v.center
@@ -804,6 +865,13 @@ class App:
 
     def draw(self, buttons):
         self.field_hits = {}
+        if self.full_scan():
+            self.draw_scan_full()
+            self.draw_overlay()
+            for b in buttons:
+                b.draw(self.surf)
+            pygame.display.flip()
+            return
         self.draw_shell()
         if self.kb:
             self.draw_kb_panel()
@@ -917,7 +985,8 @@ class App:
             signal.signal(signal.SIGUSR1, lambda *_: setattr(self, "want_shot", True))
         try:
             while True:
-                key = (self.state, self.confirm_delete, bool(self.kb), bool(self.card_qty))
+                key = (self.state, self.confirm_delete, bool(self.kb), bool(self.card_qty),
+                       self.cam is not None)
                 if key != state_key:  # rebuild the button column when the screen changes
                     buttons, state_key = self.buttons(), key
                 events = pygame.event.get()
