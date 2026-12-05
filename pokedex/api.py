@@ -115,18 +115,26 @@ def _by_number_and_total(number, set_total):
     return out
 
 
+def _fetch_many(ids):
+    """Fetch several cards at once (the Pi spends most lookup time waiting on the network)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(cid):
+        try:
+            return get_card(cid)
+        except Offline:
+            return None
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return [c for c in pool.map(one, ids) if c]
+
+
 def _by_name(name, number, set_total, max_details):
     briefs = _get("/cards", name=f"eq:{name}") or _get("/cards", name=name) or []
     briefs = [b for b in briefs if _is_physical(b)]
     if number:
         briefs = [b for b in briefs if _num(b.get("localId")) == _num(number)] or briefs
     briefs = list(reversed(briefs))  # TCGdex lists oldest first; newest is a better guess
-    cards = []
-    for b in briefs[:max_details]:
-        try:
-            cards.append(get_card(b["id"]))
-        except Offline:
-            continue
+    cards = _fetch_many([b["id"] for b in briefs[:max_details]])
     if set_total:
         cards = [c for c in cards if str(c["set"]["printedTotal"]) == _num(set_total)] or cards
     return cards
