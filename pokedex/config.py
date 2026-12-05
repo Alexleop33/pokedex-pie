@@ -14,6 +14,10 @@ PRICE_MAX_AGE_S = 24 * 3600  # re-fetch prices older than this when online
 
 # --- Camera / card geometry ---------------------------------------------------
 CAPTURE_SIZE = (2304, 1296)   # Camera Module 3 binned mode, fast + sharp enough
+COLOR_FIX_STRENGTH = 0.8     # 0 = off, 1 = full grey-world white balance
+AUTO_CAPTURE = True           # snap automatically once a card is held steady
+AUTO_STEADY_FRAMES = 6        # detections in a row with the card still
+AUTO_MOVE_PX = 12             # max corner movement (screen px) to count as still
 CARD_W, CARD_H = 630, 880     # warped card size (63 x 88 mm ratio)
 
 # Regions as fractions of the warped card: (x0, y0, x1, y1)

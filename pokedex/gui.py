@@ -262,6 +262,15 @@ class App:
         self.net_note = ""
         self.list_hits = []
         self.field_hits = {}
+        self.auto = config.AUTO_CAPTURE  # auto-capture when a card is held still
+        self.reset_auto()
+
+    def reset_auto(self):
+        self.quad = None              # detected card outline, screen coords
+        self.steady = 0               # detections in a row with the card still
+        self.armed = True             # fires once, re-arms after the card leaves
+        self.missing = 0
+        self.frame_no = 0
 
     # --- workers ---------------------------------------------------------------
     def run_job(self, status, fn, *args):
@@ -387,6 +396,8 @@ class App:
         if self.state == "scan" and state != "scan" and self.cam:
             self.cam.close()
             self.cam, self.cam_tried, self.preview = None, False, None
+        if state == "scan":
+            self.reset_auto()
         self.kb = None
         self.state, self.message = state, self.message if state == "card" else ""
         if state in ("collection", "search"):
@@ -409,7 +420,12 @@ class App:
             back = B("BACK", lambda: self.goto("home"), ORANGE, ORANGE_DARK, 48, w=120,
                      radius=24, size=20)
             back.rect.topleft = (14, 14)
-            bs = [shutter, back]
+            auto = (B("AUTO ON", self.toggle_auto, GREEN, GREEN_DARK, 48, w=150, radius=24,
+                      size=18) if self.auto else
+                    B("AUTO OFF", self.toggle_auto, KEY, KEY_DARK, 48, BLACK, w=150, radius=24,
+                      size=18))
+            auto.rect.topleft = (146, 14)
+            bs = [shutter, back, auto]
             if not IS_PI:
                 load = B("LOAD IMAGE", self.load_image, YELLOW, YELLOW_DARK, 48, BLACK,
                          w=160, radius=24, size=18)
@@ -493,6 +509,34 @@ class App:
                 return ("fail", "Camera gave no picture")
             return self.job_scan(frame)
         self.run_job("Focusing…", grab_and_scan)
+
+    def toggle_auto(self):
+        self.auto = not self.auto
+        self.reset_auto()
+
+    def track_card(self, frame):
+        """Find the card in the screen-sized preview and auto-capture once it's still."""
+        self.frame_no += 1
+        if self.frame_no % 2:        # every other frame is plenty and saves CPU
+            return
+        small = cv2.resize(frame, (W // 2, H // 2), interpolation=cv2.INTER_AREA)
+        c = cardmod.find_card(small, min_area_frac=0.12)
+        if c is None:
+            self.quad, self.steady = None, 0
+            self.missing += 1
+            if self.missing >= 4:    # card gone for a moment: ready for the next one
+                self.armed = True
+            return
+        self.missing = 0
+        quad = c * 2
+        if self.quad is not None and                 float(abs(quad - self.quad).max()) < config.AUTO_MOVE_PX:
+            self.steady += 1
+        else:
+            self.steady = 0
+        self.quad = quad
+        if self.auto and self.armed and self.steady >= config.AUTO_STEADY_FRAMES                 and not self.busy:
+            self.armed, self.steady = False, 0
+            self.capture()
 
     def load_image(self):
         try:
@@ -581,7 +625,9 @@ class App:
         frame = cv2.resize(frame, (max(W, round(w * scale)), max(H, round(h * scale))),
                            interpolation=cv2.INTER_LINEAR)
         y0, x0 = (frame.shape[0] - H) // 2, (frame.shape[1] - W) // 2
-        rgb = cv2.cvtColor(frame[y0:y0 + H, x0:x0 + W], cv2.COLOR_BGR2RGB)
+        frame = frame[y0:y0 + H, x0:x0 + W]
+        self.track_card(frame)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         self.preview = pygame.image.frombuffer(rgb.tobytes(), (W, H), "RGB")
 
     # --- drawing ---------------------------------------------------------------
@@ -749,10 +795,24 @@ class App:
                                (guide.right, guide.bottom, -1, -1)):
             pygame.draw.line(s, YELLOW, (cx, cy), (cx + 34 * dx, cy), 6)
             pygame.draw.line(s, YELLOW, (cx, cy), (cx, cy + 34 * dy), 6)
-        hint = pygame.Rect(0, 0, 300, 34)
+        if self.quad is not None:   # outline the card the camera can see
+            pts = [tuple(map(int, p)) for p in self.quad]
+            ready = self.steady >= config.AUTO_STEADY_FRAMES // 2
+            pygame.draw.lines(s, GREEN if ready else YELLOW, True, pts, 4)
+        if self.busy:
+            msg = "Got it! Reading card…"
+        elif self.quad is None:
+            msg = "Fit the card in the frame"
+        elif not self.auto:
+            msg = "Card found. Tap SCAN"
+        elif not self.armed:
+            msg = "Move the card away for the next one"
+        else:
+            msg = "Hold still…"
+        hint = pygame.Rect(0, 0, 340, 34)
         hint.midbottom = (W // 2, H - 4)
         pygame.draw.rect(s, BLACK, hint, border_radius=17)
-        text(s, "Fit the card in the frame", hint.center, 16, TEXT, "center")
+        text(s, msg, hint.center, 16, TEXT, "center")
         # small lens badge so it still reads as the Pokédex
         pygame.draw.circle(s, WHITE, (W - 40, 40), 22)
         pygame.draw.circle(s, LENS_DARK, (W - 40, 40), 17)
@@ -986,7 +1046,7 @@ class App:
         try:
             while True:
                 key = (self.state, self.confirm_delete, bool(self.kb), bool(self.card_qty),
-                       self.cam is not None)
+                       self.cam is not None, self.auto)
                 if key != state_key:  # rebuild the button column when the screen changes
                     buttons, state_key = self.buttons(), key
                 events = pygame.event.get()

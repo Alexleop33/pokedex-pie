@@ -4,8 +4,57 @@ open_camera() returns None when nothing is available, so the UI can say
 "camera not connected" instead of crashing (the CM3 hasn't arrived yet).
 """
 import cv2
+import numpy as np
 
 from . import config
+
+
+class ColorFix:
+    """Software white balance: removes the green (or any) colour cast from frames.
+
+    Uses "grey world": a typical scene averages out to grey, so each channel is
+    scaled until the three channel means match. The gains are measured on a
+    thumbnail and smoothed over frames, so it is cheap and doesn't flicker.
+    Applied with per-channel lookup tables, which is fast on the Pi Zero.
+    """
+    def __init__(self, strength=None, smooth=0.25):
+        self.strength = config.COLOR_FIX_STRENGTH if strength is None else strength
+        self.smooth = smooth
+        self.gains = None  # B, G, R multipliers
+
+    def measure(self, frame_bgr):
+        small = frame_bgr[::8, ::8].reshape(-1, 3).astype(np.float32)
+        # ignore blown highlights and near-black pixels: they carry no colour info
+        lum = small.mean(axis=1)
+        keep = small[(lum > 20) & (lum < 235)]
+        if len(keep) < 50:
+            return None
+        means = keep.mean(axis=0)
+        target = means.mean()
+        g = target / np.maximum(means, 1.0)
+        g = 1.0 + (g - 1.0) * self.strength          # partial correction keeps real colours
+        return np.clip(g, 0.6, 1.8)
+
+    def __call__(self, frame_bgr, update=True):
+        if frame_bgr is None or self.strength <= 0:
+            return frame_bgr
+        if update or self.gains is None:
+            g = self.measure(frame_bgr)
+            if g is not None:
+                self.gains = g if self.gains is None else                     self.gains + (g - self.gains) * self.smooth
+        if self.gains is None:
+            return frame_bgr
+        x = np.arange(256, dtype=np.float32)
+        out = np.empty_like(frame_bgr)
+        for c in range(3):
+            lut = np.clip(x * self.gains[c], 0, 255).astype(np.uint8)
+            out[..., c] = cv2.LUT(frame_bgr[..., c], lut)
+        return out
+
+
+def correct_colors(frame_bgr, fixer=None):
+    """Return a colour-corrected copy of a BGR frame (one-off, no smoothing)."""
+    return (fixer or ColorFix(smooth=1.0))(frame_bgr)
 
 
 class PiCamera:
@@ -28,6 +77,16 @@ class PiCamera:
         self.cam.configure(self.preview_cfg)
         self.cam.start()
         self._continuous_af()
+        self._auto_white_balance()
+        self.color_fix = ColorFix()
+
+    def _auto_white_balance(self):
+        """Make sure the camera's own auto white balance is on before we touch up."""
+        try:
+            self.cam.set_controls({"AwbEnable": True,
+                                   "AwbMode": self.controls.AwbModeEnum.Auto})
+        except Exception:
+            pass
 
     def _continuous_af(self):
         try:  # CM3 has autofocus; cards are close, so keep refocusing
@@ -36,7 +95,7 @@ class PiCamera:
             pass
 
     def preview(self):
-        return self.cam.capture_array("main")
+        return self.color_fix(self.cam.capture_array("main"))
 
     def frame(self):
         """Focus once, then grab a full-resolution still for OCR."""
@@ -46,7 +105,8 @@ class PiCamera:
             pass
         img = self.cam.switch_mode_and_capture_array(self.still_cfg, "main")
         self._continuous_af()  # the switch back to preview resets the AF mode
-        return img
+        self._auto_white_balance()
+        return self.color_fix(img, update=False)  # same gains as the preview you saw
 
     def close(self):
         self.cam.stop()
