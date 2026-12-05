@@ -285,19 +285,48 @@ class App:
                 self.results.put(("err", f"{type(e).__name__}: {e}"))
         threading.Thread(target=wrap, daemon=True).start()
 
+    @staticmethod
+    def guide_rect():
+        """The card-shaped guide on the scan screen (screen coordinates)."""
+        gh = H - 60
+        r = pygame.Rect(0, 0, int(gh * 63 / 88), gh)
+        r.center = (W // 2, H // 2)
+        return r
+
+    @classmethod
+    def guide_crop(cls, frame):
+        """Cut out whatever is inside the on-screen guide from a full camera frame.
+        The preview fills the screen the same way, so the mapping is a scale + offset."""
+        h, w = frame.shape[:2]
+        scale = max(W / w, H / h)
+        ox, oy = (w * scale - W) / 2, (h * scale - H) / 2
+        g = cls.guide_rect()
+        x0, y0 = int((g.left + ox) / scale), int((g.top + oy) / scale)
+        x1, y1 = int((g.right + ox) / scale), int((g.bottom + oy) / scale)
+        return cv2.resize(frame[max(0, y0):y1, max(0, x0):x1], (config.CARD_W, config.CARD_H))
+
     def job_scan(self, frame):
         card_bgr = cardmod.extract(frame)
-        if card_bgr is None:  # already a straight card photo (e.g. a test image)
+        how = "outline"
+        if card_bgr is None:
             h, w = frame.shape[:2]
-            if 0.6 < w / h < 0.8:
+            if 0.6 < w / h < 0.8:  # already a straight card photo (e.g. a test image)
                 card_bgr = cv2.resize(frame, (config.CARD_W, config.CARD_H))
-            else:
-                return ("fail", "No card found. Fill the frame with the card.")
+            else:                  # use what's inside the on-screen guide
+                card_bgr, how = self.guide_crop(frame), "guide"
         store = Store()  # sqlite connections are per thread
         res = identify.identify(store, card_bgr)
+        if not res.ok:             # maybe the card was upside down
+            flipped = cv2.rotate(card_bgr, cv2.ROTATE_180)
+            res2 = identify.identify(store, flipped)
+            if res2.ok:
+                res, card_bgr = res2, flipped
         if not res.ok:
+            self.save_debug(frame, card_bgr, how, res)
             name = res.ocr.get("raw_name", "").strip()
-            return ("fail", res.note or "Card not recognised" + (f" (read '{name}')" if name else ""))
+            hint = " Line it up in the box, or tap TYPE NAME."
+            return ("fail", ("Couldn't read the card" + (f" (saw '{name}')" if name else "")
+                             + "." + hint))
         c = res.card
         if "prices" in c:
             store.upsert_card(c)
@@ -310,6 +339,18 @@ class App:
             store.save_hash(c["id"], *hashmatch.hash_image(card_bgr))
         speech.announce_card(c, api.headline_price(c.get("prices")), is_new)
         return ("card", c, is_new, self._card_image_path(c, scan_path))
+
+    @staticmethod
+    def save_debug(frame, card_bgr, how, res):
+        """Keep the last failed scan so it can be inspected (data/debug/)."""
+        try:
+            d = config.DATA_DIR / "debug"
+            d.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(d / "fail_frame.jpg"), frame)
+            cv2.imwrite(str(d / "fail_card.jpg"), card_bgr)
+            (d / "fail_info.txt").write_text(f"crop={how}\nocr={res.ocr}\nnote={res.note}\n")
+        except Exception:
+            pass
 
     def _card_image_path(self, c, fallback=None):
         """Official card art (cached on disk), else our own scan."""
@@ -426,6 +467,11 @@ class App:
                       size=18))
             auto.rect.topleft = (146, 14)
             bs = [shutter, back, auto]
+            if self.message:  # last scan failed: offer typing the name instead
+                typ = B("TYPE NAME", self.type_name, BLUE, BLUE_DARK, 48, w=150, radius=24,
+                        size=18)
+                typ.rect.topright = (W - 76, 14)
+                bs.append(typ)
             if not IS_PI:
                 load = B("LOAD IMAGE", self.load_image, YELLOW, YELLOW_DARK, 48, BLACK,
                          w=160, radius=24, size=18)
@@ -509,6 +555,11 @@ class App:
                 return ("fail", "Camera gave no picture")
             return self.job_scan(frame)
         self.run_job("Focusing…", grab_and_scan)
+
+    def type_name(self):
+        self.message = ""
+        self.goto("search")
+        self.open_kb("net")
 
     def toggle_auto(self):
         self.auto = not self.auto
@@ -781,9 +832,7 @@ class App:
         else:
             s.fill(BLACK)
             text(s, "Starting camera…", (W // 2, H // 2), 24, TEXT, "center")
-        gh = H - 60  # card-shaped guide (63:88) to line the card up with
-        guide = pygame.Rect(0, 0, int(gh * 63 / 88), gh)
-        guide.center = (W // 2, H // 2)
+        guide = self.guide_rect()  # card-shaped guide (63:88) to line the card up with
         if getattr(self, "_shade", None) is None:  # built once: alpha fills are slow on the Pi
             self._shade = pygame.Surface((W, H), pygame.SRCALPHA)
             self._shade.fill((0, 0, 0, 110))
@@ -1046,7 +1095,7 @@ class App:
         try:
             while True:
                 key = (self.state, self.confirm_delete, bool(self.kb), bool(self.card_qty),
-                       self.cam is not None, self.auto)
+                       self.cam is not None, self.auto, bool(self.message))
                 if key != state_key:  # rebuild the button column when the screen changes
                     buttons, state_key = self.buttons(), key
                 events = pygame.event.get()

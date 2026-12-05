@@ -63,8 +63,10 @@ class PiCamera:
 
     def __init__(self):
         from picamera2 import Picamera2
-        from libcamera import controls
+        from libcamera import controls, Transform
         self.controls = controls
+        # The camera sits upside down in the case: flip both ways = rotate 180 degrees.
+        flip = Transform(hflip=1, vflip=1) if config.CAMERA_ROTATE_180 else Transform()
         self.cam = Picamera2()
         # picamera2 "RGB888" is BGR byte order, which is what OpenCV wants
         # Cap exposure at 1/40 s so a hand-held card doesn't smear; gain makes up the light.
@@ -74,10 +76,11 @@ class PiCamera:
         # matters on a Pi Zero sharing its supply with the screen.
         calm = {"FrameDurationLimits": (config.PREVIEW_FRAME_US, config.PREVIEW_FRAME_US)}
         self.preview_cfg = self.cam.create_preview_configuration(
-            main={"size": self.PREVIEW_SIZE, "format": "RGB888"}, buffer_count=2, controls=calm)
+            main={"size": self.PREVIEW_SIZE, "format": "RGB888"}, buffer_count=2, controls=calm,
+            transform=flip)
         self.still_cfg = self.cam.create_still_configuration(
             main={"size": config.CAPTURE_SIZE, "format": "RGB888"}, buffer_count=1,
-            controls=fast)
+            controls=fast, transform=flip)
         self.cam.configure(self.preview_cfg)
         self.cam.start()
         self._continuous_af()

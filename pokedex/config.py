@@ -14,6 +14,7 @@ PRICE_MAX_AGE_S = 24 * 3600  # re-fetch prices older than this when online
 
 # --- Camera / card geometry ---------------------------------------------------
 CAPTURE_SIZE = (2304, 1296)   # Camera Module 3 binned mode, fast + sharp enough
+CAMERA_ROTATE_180 = True       # camera is mounted upside down
 PREVIEW_FRAME_US = 40000       # live preview at 25 fps (lower = more power)
 COLOR_FIX_STRENGTH = 0.8     # 0 = off, 1 = full grey-world white balance
 AUTO_CAPTURE = True           # snap automatically once a card is held steady

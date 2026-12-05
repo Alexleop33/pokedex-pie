@@ -14,21 +14,63 @@ def _order_corners(pts):
                     dtype="float32")
 
 
-def find_card(frame_bgr, min_area_frac=0.08):
-    """Return the 4 corner points of the largest card-like quad, or None."""
-    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-    gray = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(gray, 40, 120)
-    edges = cv2.dilate(edges, None, iterations=2)
-    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+CARD_RATIO = 63 / 88  # short side / long side
 
-    min_area = min_area_frac * frame_bgr.shape[0] * frame_bgr.shape[1]
-    for c in sorted(contours, key=cv2.contourArea, reverse=True)[:5]:
-        if cv2.contourArea(c) < min_area:
-            break
-        approx = cv2.approxPolyDP(c, 0.02 * cv2.arcLength(c, True), True)
-        if len(approx) == 4:
+
+def _quad_from_contour(c):
+    """Best 4-corner fit of a contour, or None. Uses the convex hull so fingers
+    holding the card and rounded corners don't break the outline."""
+    hull = cv2.convexHull(c)
+    peri = cv2.arcLength(hull, True)
+    for eps in (0.02, 0.03, 0.045, 0.06):
+        approx = cv2.approxPolyDP(hull, eps * peri, True)
+        if len(approx) == 4 and cv2.isContourConvex(approx):
             return _order_corners(approx)
+    # Fall back to the tightest rotated rectangle when the hull is nearly rectangular.
+    (cx, cy), (w, h), ang = cv2.minAreaRect(hull)
+    if w * h > 0 and cv2.contourArea(hull) / (w * h) > 0.85:
+        return _order_corners(cv2.boxPoints(((cx, cy), (w, h), ang)))
+    return None
+
+
+def _card_shaped(q):
+    tl, tr, br, bl = q
+    a = (np.linalg.norm(tr - tl) + np.linalg.norm(br - bl)) / 2
+    b = (np.linalg.norm(bl - tl) + np.linalg.norm(br - tr)) / 2
+    if min(a, b) < 1:
+        return False
+    r = min(a, b) / max(a, b)
+    return abs(r - CARD_RATIO) < 0.12
+
+
+def _edge_maps(gray):
+    """A few edge images, from strict to loose, for dim or low-contrast scenes."""
+    g = cv2.GaussianBlur(gray, (5, 5), 0)
+    med = float(np.median(g))
+    yield cv2.dilate(cv2.Canny(g, 40, 120), None, iterations=2)
+    yield cv2.dilate(cv2.Canny(g, int(max(5, 0.4 * med)), int(min(255, 1.2 * med + 20))),
+                     None, iterations=2)
+    th = cv2.adaptiveThreshold(g, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                               cv2.THRESH_BINARY, 31, 5)
+    yield cv2.morphologyEx(255 - th, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+
+
+def find_card(frame_bgr, min_area_frac=0.08):
+    """Return the 4 corner points of the largest card-shaped quad, or None."""
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    min_area = min_area_frac * gray.shape[0] * gray.shape[1]
+    max_area = 0.95 * gray.shape[0] * gray.shape[1]
+    for edges in _edge_maps(gray):
+        contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        for c in sorted(contours, key=cv2.contourArea, reverse=True)[:8]:
+            area = cv2.contourArea(cv2.convexHull(c))
+            if area < min_area:
+                break
+            if area > max_area:
+                continue
+            q = _quad_from_contour(c)
+            if q is not None and _card_shaped(q):
+                return q
     return None
 
 
