@@ -39,6 +39,13 @@ FIELD_BOXES = {
 # Bottom strip searched with the text-line detector when the number boxes miss.
 NUMBER_STRIP = (0.0, 0.88, 1.0, 1.0)
 
+# Corner model (DocCornerNet LEAN, MIT, from the scanic project): finds cards whose
+# outline is broken up by glare. Kept only when it disagrees with the contour outline
+# by more than CORNER_AGREE x the card diagonal.
+CORNER_MODEL = True
+CORNER_MODEL_PATH = Path(__file__).resolve().parent / "models" / "doccornernet_lean.ort"
+CORNER_AGREE = 0.05
+
 # --- Multi-check scanner ------------------------------------------------------
 # Local index of every card (name, number, set total, HP, attacks, image hashes).
 # Build it on the PC with:  python -m pokedex.app build-index   (see README)

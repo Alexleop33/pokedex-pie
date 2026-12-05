@@ -191,3 +191,40 @@ def test_number_from_detected_lines():
         assert ocr._number_from_lines(np.zeros((400, 280, 3), np.uint8), Reader()) == ("25", "165")
     finally:
         ocr._finder = old
+
+
+def _glare_card_frame():
+    import cv2
+    import numpy as np
+    frame = np.full((720, 1280, 3), (40, 90, 60), np.uint8)
+    corners = np.float32([[500, 120], [770, 130], [760, 600], [490, 590]])
+    cv2.fillConvexPoly(frame, corners.astype(np.int32), (40, 200, 230))      # yellow border
+    inner = corners.mean(0) + (corners - corners.mean(0)) * 0.9
+    cv2.fillConvexPoly(frame, inner.astype(np.int32), (180, 120, 90))
+    yy, xx = np.mgrid[0:720, 0:1280].astype(np.float32)
+    glare = 400 * np.exp(-(((xx - 765) / 60) ** 2 + ((yy - 360) / 120) ** 2))  # over the right edge
+    frame = np.clip(frame + glare[..., None], 0, 255).astype(np.uint8)
+    return frame, corners
+
+
+def test_snap_to_edges_recovers_outline_through_glare():
+    import numpy as np
+    from pokedex import card
+    frame, truth = _glare_card_frame()
+    rough = truth + np.float32([[15, -12], [-10, 14], [12, 10], [-14, -9]])
+    q = card.snap_to_edges(frame, rough)
+    assert q is not None
+    assert np.abs(card._order_corners(q) - card._order_corners(truth)).max() < 6
+
+
+
+def test_find_card_falls_back_to_contours_without_model():
+    import numpy as np
+    from pokedex import card, config
+    frame, truth = _glare_card_frame()
+    old = config.CORNER_MODEL
+    config.CORNER_MODEL = False
+    try:
+        card.find_card(frame, prefer=(470, 100, 800, 620))  # must not raise
+    finally:
+        config.CORNER_MODEL = old

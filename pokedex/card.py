@@ -111,13 +111,7 @@ def card_candidates(frame_bgr, min_area_frac=0.08, limit=8):
     return found
 
 
-def find_card(frame_bgr, min_area_frac=0.08, prefer=None):
-    """Return the 4 corner points of the most likely card, or None.
-
-    prefer: (x0, y0, x1, y1) of the on-screen guide in frame pixels. Outlines that sit
-    in the guide, are big, and have an even border win; this stops the scanner
-    locking onto a box, a phone or a patterned cloth next to the card."""
-    cands = card_candidates(frame_bgr, min_area_frac)
+def _pick_outline(frame_bgr, cands, prefer):
     if not cands:
         return None
     if len(cands) == 1 and prefer is None:
@@ -131,6 +125,175 @@ def find_card(frame_bgr, min_area_frac=0.08, prefer=None):
             s += 2.0 * _box_iou(q, prefer)
         return s
     return max(cands, key=score)
+
+
+def find_card(frame_bgr, min_area_frac=0.08, prefer=None):
+    """Return the 4 corner points of the most likely card, or None.
+
+    prefer: (x0, y0, x1, y1) of the on-screen guide in frame pixels. Outlines that sit
+    in the guide, are big, and have an even border win; this stops the scanner
+    locking onto a box, a phone or a patterned cloth next to the card.
+
+    Glare on holo, metallic and sleeved cards breaks the outline into pieces, so the
+    contour search alone often misses the card or picks a wrong box. A small corner
+    model (DocCornerNet) gives a rough outline that doesn't need a closed contour; each
+    side is then snapped to the strongest straight edge near it, ignoring glare gaps.
+    The contour outline is kept when the two agree, since it is the more precise."""
+    outline = _pick_outline(frame_bgr, card_candidates(frame_bgr, min_area_frac), prefer)
+    if not config.CORNER_MODEL:
+        return outline
+    starts = [corners_model(frame_bgr, prefer)]
+    if prefer is not None and starts[0] is None:  # model unsure: start from the guide box
+        x0, y0, x1, y1 = prefer
+        starts.append(np.float32([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]))
+    best, best_support = None, 0.0
+    for rough in starts:
+        if rough is None:
+            continue
+        q, support = snap_to_edges(frame_bgr, rough, with_support=True)
+        if q is not None and _card_shaped(q) and support > best_support:
+            best, best_support = q, support
+    if best is None:
+        return outline
+    if outline is None:
+        return best
+    diag = float(np.hypot(*np.ptp(best, 0)))
+    agree = float(np.abs(_order_corners(outline) - _order_corners(best)).sum(1).max())
+    if agree < config.CORNER_AGREE * diag:
+        return outline  # same card; the contour corners are the more precise
+    # They disagree: keep whichever has straight edges along more of its sides.
+    _, outline_support = snap_to_edges(frame_bgr, _order_corners(outline), band_frac=0.01,
+                                       passes=1, with_support=True)
+    return outline if outline_support >= best_support else best
+
+
+# --- Corner model + edge snapping --------------------------------------------------
+_corner_sess = False  # False = not loaded yet, None = unavailable
+_MEAN = np.array([0.485, 0.456, 0.406], np.float32)
+_STD = np.array([0.229, 0.224, 0.225], np.float32)
+
+
+def _corner_session():
+    global _corner_sess
+    if _corner_sess is False:
+        try:
+            import onnxruntime as ort
+            opt = ort.SessionOptions()
+            opt.enable_cpu_mem_arena = False
+            opt.intra_op_num_threads = config.OCR_THREADS
+            opt.log_severity_level = 3
+            _corner_sess = ort.InferenceSession(str(config.CORNER_MODEL_PATH), sess_options=opt,
+                                                providers=["CPUExecutionProvider"])
+        except Exception as e:
+            print(f"[card] corner model unavailable ({e})")
+            _corner_sess = None
+    return _corner_sess
+
+
+def corners_model(frame_bgr, prefer=None, min_score=0.5):
+    """Rough card corners (TL, TR, BR, BL) from the corner model, or None.
+    Looks at the guide area plus a margin (the whole frame without a guide)."""
+    sess = _corner_session()
+    if sess is None:
+        return None
+    h, w = frame_bgr.shape[:2]
+    if prefer is not None:
+        x0, y0, x1, y1 = prefer
+        pw, ph = 0.25 * (x1 - x0), 0.25 * (y1 - y0)
+        X0, Y0 = int(max(0, x0 - pw)), int(max(0, y0 - ph))
+        X1, Y1 = int(min(w, x1 + pw)), int(min(h, y1 + ph))
+    else:
+        X0, Y0, X1, Y1 = 0, 0, w, h
+    roi = frame_bgr[Y0:Y1, X0:X1]
+    x = cv2.resize(roi, (224, 224), interpolation=cv2.INTER_AREA)[:, :, ::-1].astype(np.float32)
+    x = ((x / 255.0 - _MEAN) / _STD)[None]
+    coords, logit = sess.run(None, {sess.get_inputs()[0].name: x})
+    if 1 / (1 + np.exp(-float(logit[0, 0]))) < min_score:
+        return None
+    return (coords[0].reshape(4, 2) * [X1 - X0, Y1 - Y0] + [X0, Y0]).astype(np.float32)
+
+
+def _edge_strength(img_bgr):
+    """Colour gradient magnitude (max over channels): glare washes out brightness, but a
+    coloured border still differs from the table in at least one channel."""
+    b = cv2.GaussianBlur(img_bgr, (5, 5), 0).astype(np.float32)
+    gx = cv2.Sobel(b, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(b, cv2.CV_32F, 0, 1, ksize=3)
+    return np.sqrt(gx * gx + gy * gy).max(axis=2)
+
+
+def _ransac_line(pts, rng, iters=60, tol=1.5):
+    n = len(pts)
+    if n < 6:
+        return None
+    best = None
+    for _ in range(iters):
+        i, j = rng.choice(n, 2, replace=False)
+        d = pts[j] - pts[i]
+        length = float(np.hypot(*d))
+        if length < 1e-3:
+            continue
+        inl = np.abs((pts - pts[i]) @ (np.array([-d[1], d[0]]) / length)) < tol
+        if best is None or inl.sum() > best.sum():
+            best = inl
+    if best is None or best.sum() < max(6, 0.35 * n):
+        return None
+    vx, vy, x0, y0 = cv2.fitLine(pts[best].astype(np.float32), cv2.DIST_HUBER, 0, 0.01, 0.01).ravel()
+    return np.array([x0, y0]), np.array([vx, vy]), int(best.sum())
+
+
+def _intersect(l1, l2):
+    (p, d, _), (q, e, _) = l1, l2
+    a = np.array([d, -e]).T
+    if abs(np.linalg.det(a)) < 1e-6:
+        return None
+    return p + np.linalg.solve(a, q - p)[0] * d
+
+
+def snap_to_edges(frame_bgr, quad, scale=0.5, band_frac=0.05, samples=48, passes=2,
+                  with_support=False):
+    """Move each side of a rough quad (TL, TR, BR, BL) onto the strongest straight edge
+    near it: sample gradient profiles across the side, take each peak, fit a line with
+    RANSAC (glare gaps and highlight blobs become outliers), intersect the lines."""
+    rng = np.random.default_rng(0)
+    img = cv2.resize(frame_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    g = _edge_strength(img)
+    q = np.float32(quad) * scale
+    band = band_frac * float(np.hypot(*np.ptp(q, 0)))
+    for _ in range(passes):
+        c = q.mean(0)
+        lines = []
+        for k in range(4):
+            a, b = q[k], q[(k + 1) % 4]
+            d = (b - a) / max(float(np.hypot(*(b - a))), 1e-6)
+            n = np.array([-d[1], d[0]])
+            if (c - a) @ n > 0:
+                n = -n  # point outwards
+            ts = np.linspace(0.08, 0.92, samples)
+            ss = np.linspace(-band, band, int(2 * band) + 1)
+            pts = a + ts[:, None, None] * (b - a) + ss[None, :, None] * n
+            vals = cv2.remap(g, pts[..., 0].astype(np.float32), pts[..., 1].astype(np.float32),
+                             cv2.INTER_LINEAR, borderValue=0)
+            # Outermost strong edge, not just the strongest: a card's inner frame (the
+            # line between border and art box) is often sharper than its outer edge.
+            top = vals.max(1, keepdims=True)
+            strong = vals >= 0.7 * top
+            idx = vals.shape[1] - 1 - np.argmax(strong[:, ::-1], axis=1)
+            peak = vals[np.arange(samples), idx]
+            keep = peak > max(8.0, 0.25 * float(np.median(peak)))
+            lines.append(_ransac_line(pts[np.arange(samples), idx][keep], rng))
+        corners = []
+        for k in range(4):  # corner k sits between side k-1 and side k
+            if lines[k - 1] is None or lines[k] is None:
+                return (None, 0.0) if with_support else None
+            p = _intersect(lines[k - 1], lines[k])
+            if p is None:
+                return (None, 0.0) if with_support else None
+            corners.append(p)
+        support = min(ln[2] for ln in lines) / samples  # weakest side's share of edge hits
+        q = np.float32(corners)
+        band = max(4.0, band / 3)
+    return (q / scale, support) if with_support else q / scale
 
 
 def sharpness(img_bgr):
