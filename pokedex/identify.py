@@ -40,21 +40,55 @@ def rank_by_text(cands, text, number=None):
     return sorted(cands, key=lambda c: -c["_text_score"])
 
 
+def _known_name(raw):
+    """Cleaned name if it reads as a real Pokémon (keeps 'ex', 'V'...), else None."""
+    from . import names
+    if not raw:
+        return None
+    if not names.all_names():
+        return raw  # no dictionary (offline first run): trust the OCR
+    known, score = names.find_in_text(raw)
+    if known and score >= 0.84:
+        return raw if names._key(known) in names._key(raw) else known
+    return None
+
+
 def identify(store, card_bgr):
+    """Name + collector number are the key.
+
+    1. OCR the whole card both ways up: finds the Pokémon name anywhere (checked
+       against the list of all Pokémon), the number if legible, and which way up
+       the card is. Cheap (~2 s on the Pi Zero) and doesn't need a perfect crop.
+    2. If the number is still missing, read the bottom-corner number box on the
+       right-way-up card; if the name is missing, read the name box.
+    3. Look the card up on TCGdex by name + number; when several printings
+       match, the attack names in the OCR text, then the image hash, pick one.
+    """
     res = Result()
     if ocr.available():
-        res.ocr = ocr.read_card(card_bgr)
-        name, number = res.ocr["name"], res.ocr["number"]
-        if name:  # trust the name box only if it reads as a real Pokémon name
-            from . import names
-            known, score = names.find_in_text(name)
-            if known and score >= 0.84:  # keep suffixes like "ex" when the base name is right
-                name = name if names._key(known) in names._key(name) else known
-            elif names.all_names():
-                name = None
+        full = ocr.read_anywhere(card_bgr)
+        img = cv2.rotate(card_bgr, cv2.ROTATE_180) if full["flipped"] else card_bgr
+        name, number, total = full["name"], full["number"], full["set_total"]
+        res.ocr = dict(full_text=" ".join(full["text"].split())[:400],
+                       full_name=name, flipped=full["flipped"], raw_name="", raw_number="")
+        if not number:
+            number, total, res.ocr["raw_number"] = ocr.read_number(img, ocr.NUMBER_PASSES[:2])
+        if not name:
+            for im in (img, cv2.rotate(img, cv2.ROTATE_180)):
+                cleaned, res.ocr["raw_name"] = ocr.read_name(im)
+                name = _known_name(cleaned)
+                if name:
+                    img = im
+                    break
+        res.ocr.update(name=name, number=number, set_total=total)
         if name or number:
             try:
-                cands = api.search(name or None, number, res.ocr["set_total"])
+                cands = api.search(name, number, total, max_details=12)
+                if name:  # the name wins: drop number-only hits for a different Pokémon
+                    from . import names
+                    k = names._key(name)
+                    cands = ([c for c in cands if k in names._key(c.get("name", ""))]
+                             or api.search(name, None, None, max_details=12))
             except api.Offline as e:
                 cands, res.note = [], f"offline: {e}"
                 local = store.find_local(name, number) if name else []
@@ -62,34 +96,14 @@ def identify(store, card_bgr):
                     res.card, res.method = dict(local[0]), "ocr"
                     return res
             if cands:
-                cands = _pick(cands, res.ocr)
-                if len(cands) > 1:
-                    cands = hashmatch.rank_candidates(card_bgr, cands)
+                cands = rank_by_text(_pick(cands, res.ocr), full["text"], number)
+                top = [c for c in cands if c["_text_score"] == cands[0]["_text_score"]]
+                if len(top) > 1:
+                    top = hashmatch.rank_candidates(img, top)
                     res.method = "ocr+hash"
                 else:
                     res.method = "ocr"
-                res.card = cands[0]
-                return res
-
-    # Fallback 1: read the whole card (works when the crop isn't exact or the
-    # card is upside down), then use attack names to pick the exact printing.
-    if ocr.available():
-        full = ocr.read_anywhere(card_bgr)
-        res.ocr["full_text"] = " ".join(full["text"].split())[:400]
-        res.ocr["full_name"], res.ocr["full_number"] = full["name"], full["number"]
-        if full["name"] or full["number"]:
-            try:
-                cands = api.search(full["name"], full["number"], full["set_total"],
-                                   max_details=12)
-            except api.Offline as e:
-                cands, res.note = [], f"offline: {e}"
-            if cands:
-                cands = rank_by_text(cands, full["text"], full["number"])
-                img = cv2.rotate(card_bgr, cv2.ROTATE_180) if full["flipped"] else card_bgr
-                top = [c for c in cands if c.get("_text_score") == cands[0].get("_text_score")]
-                if len(top) > 1:
-                    top = hashmatch.rank_candidates(img, top)
-                res.card, res.method = top[0], "full-ocr"
+                res.card = top[0]
                 return res
 
     # Fallback 2: compare against hashes of cards seen/indexed before

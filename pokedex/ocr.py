@@ -97,22 +97,30 @@ def parse_number(raw):
     return strip(num), strip(total)
 
 
-def read_card(card_bgr):
-    """Return dict(name, number, set_total, raw_name, raw_number)."""
-    raw_name = _tesseract(_prep(cardmod.crop(card_bgr, config.NAME_BOX)), psm=7)
-    number = total = None
-    raw_number = ""
+def read_name(card_bgr):
+    raw = _tesseract(_prep(cardmod.crop(card_bgr, config.NAME_BOX)), psm=7)
+    return clean_name(raw), raw
+
+
+def read_number(card_bgr, passes=NUMBER_PASSES):
+    """Collector number from the bottom corners: (number, set_total, raw)."""
+    raw = ""
     for box in config.NUMBER_BOXES:
         crop = cardmod.crop(card_bgr, box)
-        for scale, psm, mode in NUMBER_PASSES:
-            raw_number = _tesseract(_prep(crop, scale, mode), psm=psm,
-                                    whitelist="0123456789/ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-            number, total = parse_number(raw_number)
+        for scale, psm, mode in passes:
+            raw = _tesseract(_prep(crop, scale, mode), psm=psm,
+                             whitelist="0123456789/ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+            number, total = parse_number(raw)
             if number:
-                break
-        if number:
-            break
-    return dict(name=clean_name(raw_name), number=number, set_total=total,
+                return number, total, raw
+    return None, None, raw
+
+
+def read_card(card_bgr):
+    """Return dict(name, number, set_total, raw_name, raw_number)."""
+    name, raw_name = read_name(card_bgr)
+    number, total, raw_number = read_number(card_bgr)
+    return dict(name=name, number=number, set_total=total,
                 raw_name=raw_name, raw_number=raw_number)
 
 
@@ -124,7 +132,7 @@ def read_anywhere(card_bgr):
     for flipped in (False, True):
         img = cv2.rotate(card_bgr, cv2.ROTATE_180) if flipped else card_bgr
         for mode in ("otsu", "adaptive"):
-            text = _tesseract(_prep(img, 1.5, mode), psm=11)
+            text = _tesseract(_prep(img, 1.0, mode), psm=11)
             name, score = names.find_in_text(text)
             number, total = parse_number(text)
             score += 0.5 if number else 0.0
