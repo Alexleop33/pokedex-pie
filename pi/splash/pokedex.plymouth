@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Pokedex
+Description=Custom loading screen for the Pokedex
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/pokedex
+ScriptFile=/usr/share/plymouth/themes/pokedex/pokedex.script

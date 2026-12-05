@@ -1,0 +1,22 @@
+# Full-screen splash image with three dots circling under it while the Pi boots.
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+sw = Window.GetWidth();
+sh = Window.GetHeight();
+bg = Image("splash.png");
+bg_sprite = Sprite(bg.Scale(sw, sh));
+bg_sprite.SetPosition(0, 0, 0);
+
+dot = Image("dot.png");
+for (i = 0; i < 3; i++)
+  dots[i] = Sprite(dot);
+t = 0;
+fun refresh() {
+  t++;
+  for (i = 0; i < 3; i++) {
+    a = t / 12 + i * 0.5;
+    dots[i].SetPosition(sw / 2 + Math.Cos(a) * 14 - 7, sh - sh / 6 + Math.Sin(a) * 14 - 7, 10);
+    dots[i].SetOpacity(1 - i * 0.3);
+  }
+}
+Plymouth.SetRefreshFunction(refresh);
