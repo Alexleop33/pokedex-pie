@@ -265,6 +265,7 @@ class App:
         self.thumbs = {}              # card id -> pygame surface for the binder
         self.thumb_fetching = set()
         self.search_anim = None       # (start time, going_up) while the search bar moves
+        self.search_mode = "mine"     # Search page: "mine" (my cards) or "all" (online)
         self.back_to = "home"         # where BACK goes from the card screen
         self.cam = None
         self.cam_tried = False
@@ -504,7 +505,7 @@ class App:
             return [back, prev, nxt, lst]
         if self.state == "home":
             bs = [B("SCAN", lambda: self.goto("scan"), GREEN, GREEN_DARK),
-                  B("SEARCH", lambda: self.goto("search")),
+                  B("SEARCH", self.open_search),
                   B("COLLECTION", self.open_binder, YELLOW, YELLOW_DARK, fg=BLACK)]
             if not IS_PI:
                 bs.append(B("QUIT", self.quit, ORANGE, ORANGE_DARK))
@@ -547,7 +548,9 @@ class App:
                 bs = [B("ADD", lambda: self.change_qty(+1), GREEN, GREEN_DARK, 58)]
             bs.append(self.back_button(self.back_to))
         elif self.state == "search":
-            bs = [B("TYPE", lambda: self.open_kb("net")), self.back_button("home")]
+            bs = [B("TYPE", lambda: self.open_kb("collection" if self.search_mode == "mine"
+                                                 else "net")),
+                  self.back_button("home")]
         else:  # collection
             bs = [B("BINDER", self.open_binder, YELLOW, YELLOW_DARK, fg=BLACK),
                   B("SEARCH", lambda: self.open_kb("collection")),
@@ -607,6 +610,10 @@ class App:
                 return ("fail", "Camera gave no picture")
             return self.job_scan(frame)
         self.run_job("Focusing…", grab_and_scan)
+
+    def open_search(self):
+        self.search_mode = "mine"
+        self.goto("search")
 
     def open_binder(self):
         self.page = 0
@@ -1079,8 +1086,8 @@ class App:
         owned = f"Owned: x{self.card_qty}" if self.card_qty else "Not in your collection"
         text(s, owned, (tx, v.bottom - 32), 20, GREEN if self.card_qty else TEXT_DIM)
 
-    def draw_collection(self):
-        v = self.view()
+    def draw_collection(self, v=None):
+        v = v or self.view()
         field = pygame.Rect(v.x + 8, v.y + 8, v.w - 16, 40)
         self.draw_field(field, self.query, "Search name, set, number or note",
                         "collection", bool(self.kb))
@@ -1098,8 +1105,28 @@ class App:
             (r["name"], f"{r['set_name'] or ''}  #{r['number']}", f"x{r['qty']}", GREEN,
              money(p), YELLOW, ("own", r["card_id"])) for r, p in rows], empty)
 
-    def draw_search(self):
-        v = self.view()
+    def draw_search_page(self):
+        """Search: a My cards / All cards toggle on top of the right list."""
+        s, v = self.surf, self.view()
+        seg = pygame.Rect(v.x + 8, v.y + 8, min(360, v.w - 16), 40)
+        halves = [("mine", "My cards"), ("all", "All cards")]
+        pygame.draw.rect(s, BAR_BG, seg, border_radius=20)
+        for i, (mode, label) in enumerate(halves):
+            r = pygame.Rect(seg.x + i * seg.w // 2, seg.y, seg.w // 2, seg.h)
+            on = self.search_mode == mode
+            if on:
+                pygame.draw.rect(s, BLUE, r.inflate(-6, -6), border_radius=17)
+            text(s, label, r.center, 17, WHITE if on else TEXT_DIM, "center")
+            self.field_hits["mode:" + mode] = r
+        pygame.draw.rect(s, SCREEN_LINE, seg, 2, border_radius=20)
+        rest = pygame.Rect(v.x, seg.bottom + 2, v.w, v.bottom - seg.bottom - 2)
+        if self.search_mode == "mine":
+            self.draw_collection(rest)
+        else:
+            self.draw_search(rest)
+
+    def draw_search(self, v=None):
+        v = v or self.view()
         field = pygame.Rect(v.x + 8, v.y + 8, v.w - 16, 40)
         self.draw_field(field, self.net_query, "Search every Pokémon card online",
                         "net", bool(self.kb))
@@ -1180,13 +1207,13 @@ class App:
             if self.state == "card":
                 self.draw_note_editor()
             elif self.state == "search":
-                self.draw_search()
+                self.draw_search_page()
             else:
                 self.draw_collection()
             self.kb.draw(self.surf)
         else:
             {"home": self.draw_home, "scan": self.draw_scan, "card": self.draw_card,
-             "collection": self.draw_collection, "search": self.draw_search}[self.state]()
+             "collection": self.draw_collection, "search": self.draw_search_page}[self.state]()
         self.draw_overlay()
         for b in buttons:
             b.draw(self.surf)
@@ -1271,7 +1298,19 @@ class App:
             return
         for key, rect in self.field_hits.items():
             if rect.collidepoint(pos):
-                if key == "binder" and not self.kb:
+                if key.startswith("mode:"):
+                    mode = key.split(":", 1)[1]
+                    if mode != self.search_mode:
+                        self.search_mode, self.scroll = mode, 0
+                        if self.kb:  # keep typing, now into the other list
+                            typed = self.kb.value
+                            self.close_kb()
+                            if mode == "mine":
+                                self.query = typed
+                            else:
+                                self.net_query = typed
+                            self.open_kb("collection" if mode == "mine" else "net")
+                elif key == "binder" and not self.kb:
                     self.start_binder_search()
                 elif key.endswith(":clear"):
                     if key.startswith(("collection", "binder")):
