@@ -67,6 +67,7 @@ BAR = pygame.Rect(W - BAR_W, 0, BAR_W, H)
 SIDE_X, SIDE_W = BAR.x + 14, BAR_W - 28
 VIEW = pygame.Rect(12, 12, BAR.x - 24, H - 84)  # content; BACK lives below it, bottom left
 BACK_POS = (12, H - 60)
+FULL_VIEW = pygame.Rect(12, 12, W - 24, H - 84)  # screens without the side bar
 KB_RECT = pygame.Rect(0, H - 232, W, 232)       # on-screen keyboard
 KB_VIEW = pygame.Rect(12, 12, W - 24, KB_RECT.y - 24)
 BINDER_COLS, BINDER_ROWS = 4, 2
@@ -551,11 +552,17 @@ class App:
             bs = [B("TYPE", lambda: self.open_kb("collection" if self.search_mode == "mine"
                                                  else "net")),
                   self.back_button("home")]
-        else:  # collection
-            bs = [B("BINDER", self.open_binder, YELLOW, YELLOW_DARK, fg=BLACK),
-                  B("SEARCH", lambda: self.open_kb("collection")),
-                  B("SCAN", lambda: self.goto("scan"), GREEN, GREEN_DARK),
-                  self.back_button("binder")]
+        else:  # collection list: no side bar, buttons along the bottom
+            back = self.back_button("binder")
+            binder = B("BINDER", self.open_binder, YELLOW, YELLOW_DARK, 48, BLACK, w=130,
+                       radius=24, size=20)
+            binder.rect.topleft = (BACK_POS[0] + 130 + 12, BACK_POS[1])
+            scan = B("SCAN", lambda: self.goto("scan"), GREEN, GREEN_DARK, 48, w=130,
+                     radius=24, size=20)
+            scan.rect.topright = (W - 12, BACK_POS[1])
+            for b in (binder, scan):
+                b.placed = True
+            return [back, binder, scan]
         gap = 12 if len(bs) > 4 else 16
         y = 16
         for b in bs:
@@ -818,7 +825,9 @@ class App:
 
     # --- drawing ---------------------------------------------------------------
     def view(self):
-        return KB_VIEW if self.kb else VIEW
+        if self.kb:
+            return KB_VIEW
+        return FULL_VIEW if self.state == "collection" else VIEW
 
     def draw_background(self):
         """Plain full-screen layout: content on the left, button bar on the right."""
@@ -826,6 +835,9 @@ class App:
         s.fill(BG)
         if self.kb:
             self.draw_screen(KB_VIEW)
+            return
+        if self.state == "collection":  # list view has its buttons along the bottom
+            self.draw_screen(FULL_VIEW)
             return
         pygame.draw.rect(s, BAR_BG, BAR)
         pygame.draw.line(s, SCREEN_LINE, (BAR.x, 0), (BAR.x, H), 2)
@@ -1180,10 +1192,29 @@ class App:
             text(s, self.message, box.center, 16, TEXT, "center", box.w - 20)
 
     def draw(self, buttons):
+        self.render(buttons)
+        pygame.display.flip()
+
+    def prewarm(self):
+        """Draw every screen once off-screen (fonts, art) so the first visit is quick."""
+        self.warmed = True
+        keep = self.state
+        try:
+            for st in ("home", "search", "binder", "collection"):
+                self.state = st
+                self.render(self.buttons())
+        except Exception as e:  # never let warming up break the intro
+            print("prewarm:", e)
+        finally:
+            self.state = keep
+
+    def render(self, buttons):
         self.field_hits = {}
         if self.state == "boot":
+            if not getattr(self, "warmed", False):
+                self.prewarm()
+            self.field_hits = {}
             self.draw_boot()
-            pygame.display.flip()
             return
         if self.state == "binder":
             self.draw_binder()
@@ -1193,14 +1224,12 @@ class App:
                 self.draw_overlay_full()
                 for b in buttons:
                     b.draw(self.surf)
-            pygame.display.flip()
             return
         if self.full_scan():
             self.draw_scan_full()
             self.draw_overlay()
             for b in buttons:
                 b.draw(self.surf)
-            pygame.display.flip()
             return
         self.draw_background()
         if self.kb:
@@ -1217,7 +1246,6 @@ class App:
         self.draw_overlay()
         for b in buttons:
             b.draw(self.surf)
-        pygame.display.flip()
 
     # --- input -------------------------------------------------------------------
     def handle(self, ev, buttons):
@@ -1343,18 +1371,25 @@ class App:
         if hasattr(signal, "SIGUSR1"):
             signal.signal(signal.SIGUSR1, lambda *_: setattr(self, "want_shot", True))
         try:
+            def screen_key():
+                return (self.state, self.confirm_delete, bool(self.kb), bool(self.card_qty),
+                        self.cam is not None, self.auto, bool(self.message), self.search_mode)
+
             while True:
-                key = (self.state, self.confirm_delete, bool(self.kb), bool(self.card_qty),
-                       self.cam is not None, self.auto, bool(self.message))
-                if key != state_key:  # rebuild the button column when the screen changes
-                    buttons, state_key = self.buttons(), key
                 events = pygame.event.get()
                 for ev in events:
                     self.handle(ev, buttons)
+                    if screen_key() != state_key:  # a tap switched screens
+                        buttons, state_key = self.buttons(), screen_key()
                 had_result = not self.results.empty()
                 self.poll_results()
                 if self.state == "scan":
                     self.update_preview()
+                # Rebuild the buttons for whatever screen we are on now, so the frame
+                # drawn right after a tap already shows the new screen's buttons.
+                if screen_key() != state_key:
+                    buttons, state_key = self.buttons(), screen_key()
+                    had_result = True
                 # Redraw only when something can have changed (keeps the Pi Zero cool);
                 # twice a second keeps the text caret blinking.
                 now = time.time()
