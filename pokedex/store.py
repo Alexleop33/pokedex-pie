@@ -71,6 +71,12 @@ class Store:
             args.append(number)
         return self.db.execute(q, args).fetchall()
 
+    def find_custom(self, name):
+        """Cards you added yourself (ids start with 'my-') with this name."""
+        return self.db.execute(
+            "SELECT * FROM cards WHERE id LIKE 'my-%' AND name LIKE ? COLLATE NOCASE",
+            (f"%{name}%",)).fetchall()
+
     # --- collection ----------------------------------------------------------
     def owned(self, card_id):
         return self.db.execute("SELECT * FROM collection WHERE card_id=?",

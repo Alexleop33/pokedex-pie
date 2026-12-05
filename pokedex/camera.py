@@ -57,6 +57,20 @@ def correct_colors(frame_bgr, fixer=None):
     return (fixer or ColorFix(smooth=1.0))(frame_bgr)
 
 
+class CameraStalled(RuntimeError):
+    """The camera stopped delivering frames."""
+
+
+def preload():
+    """Import the (slow to load) camera libraries ahead of time, e.g. during the intro,
+    so the scan screen opens quickly."""
+    try:
+        import picamera2  # noqa: F401
+        import libcamera  # noqa: F401
+    except Exception:
+        pass
+
+
 class PiCamera:
     """Small, fast stream for the live preview; full-res still only on CAPTURE."""
     PREVIEW_SIZE = (800, 450)   # 16:9 like the sensor, about the screen's size
@@ -101,8 +115,15 @@ class PiCamera:
         except Exception:
             pass
 
-    def preview(self):
-        return self.color_fix(self.cam.capture_array("main"))
+    def preview(self, timeout=2.0):
+        """Latest preview frame. Raises CameraStalled if the camera stops sending
+        frames (loose ribbon, brownout) instead of freezing the whole UI."""
+        job = self.cam.capture_array("main", wait=False)
+        try:
+            img = self.cam.wait(job, timeout=timeout)
+        except Exception as e:
+            raise CameraStalled(str(e) or "no frame from the camera") from e
+        return self.color_fix(img)
 
     def frame(self):
         """Focus once, then grab a full-resolution still for OCR."""

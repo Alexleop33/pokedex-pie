@@ -334,22 +334,28 @@ class App:
         x1, y1 = int((g.right + ox) / scale), int((g.bottom + oy) / scale)
         return cv2.resize(frame[max(0, y0):y1, max(0, x0):x1], (config.CARD_W, config.CARD_H))
 
+    def scan_crops(self, frame):
+        """Card crops to try, best guess first: the detected outline, the same outline
+        grown a little (the detector sometimes stops short of the name bar), then
+        whatever is inside the on-screen guide."""
+        q = cardmod.find_card(frame)
+        if q is not None:
+            yield cardmod.warp_card(frame, q), "outline"
+            c = q.mean(0)
+            yield cardmod.warp_card(frame, (c + (q - c) * 1.12).astype("float32")), "outline+"
+        h, w = frame.shape[:2]
+        if 0.6 < w / h < 0.8:  # already a straight card photo (e.g. a test image)
+            yield cv2.resize(frame, (config.CARD_W, config.CARD_H)), "photo"
+        else:
+            yield self.guide_crop(frame), "guide"
+
     def job_scan(self, frame):
-        card_bgr = cardmod.extract(frame)
-        how = "outline"
-        if card_bgr is None:
-            h, w = frame.shape[:2]
-            if 0.6 < w / h < 0.8:  # already a straight card photo (e.g. a test image)
-                card_bgr = cv2.resize(frame, (config.CARD_W, config.CARD_H))
-            else:                  # use what's inside the on-screen guide
-                card_bgr, how = self.guide_crop(frame), "guide"
         store = Store()  # sqlite connections are per thread
-        res = identify.identify(store, card_bgr)
-        if not res.ok:             # maybe the card was upside down
-            flipped = cv2.rotate(card_bgr, cv2.ROTATE_180)
-            res2 = identify.identify(store, flipped)
-            if res2.ok:
-                res, card_bgr = res2, flipped
+        # identify() reads the card both ways up itself, so no separate flip retry
+        for card_bgr, how in self.scan_crops(frame):
+            res = identify.identify(store, card_bgr)
+            if res.ok:
+                break
         if not res.ok:
             self.save_debug(frame, card_bgr, how, res)
             name = res.ocr.get("raw_name", "").strip()
@@ -810,7 +816,13 @@ class App:
             self.cam = camera.open_camera(self.test_image, allow_webcam=not IS_PI)
         if not self.cam or self.busy:
             return
-        frame = self.cam.preview()
+        try:
+            frame = self.cam.preview()
+        except camera.CameraStalled:
+            self.cam.close() if hasattr(self.cam, "close") else None
+            self.cam, self.preview = None, None
+            self.message = "Camera stopped responding. Check its ribbon cable, then reopen SCAN."
+            return
         if frame is None:
             return
         h, w = frame.shape[:2]

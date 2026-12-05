@@ -32,6 +32,7 @@ NUMBER_BOXES = [
 # --- Hash fallback ------------------------------------------------------------
 HASH_SIZE = 16          # 16x16 = 256-bit pHash and dHash (8x8 collides at ~20k cards)
 HASH_MAX_DISTANCE = 90  # combined pHash+dHash bits; above this = "no match"
+SEEN_SURE_DISTANCE = 40  # a card you scanned before this close: match instantly
 
 # --- Pins (see project memory / README) ----------------------------------------
 PLAIN = dict(spi_device=0, dc=25, rst=24, bl=12, width=480, height=320)
