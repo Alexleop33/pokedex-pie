@@ -13,7 +13,8 @@ import pygame
 
 ASSETS = Path(__file__).parent / "assets"
 MSG = "Happy Birthday Steph"
-DURATION = 3.4  # seconds, then the app goes to home
+DURATION = 5.5  # seconds, then the app goes to home
+PACE = 1.25     # >1 plays the drop/hop slower; the rest of DURATION holds the idle bob
 
 
 def _ease_out(x):
@@ -198,6 +199,7 @@ class BirthdayIntro:
                         rng.uniform(0, 6.3), rng.choice((2, 2, 3))) for _ in range(26)]
 
     def draw(self, s, t):
+        t /= PACE
         s.blit(self.glade, (0, 0))
 
         # spores / fireflies drifting up and swaying
