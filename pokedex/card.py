@@ -94,8 +94,11 @@ def card_candidates(frame_bgr, min_area_frac=0.08, limit=8):
     found = []
     for edges in _edge_maps(gray):
         contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-        for c in sorted(contours, key=lambda c: cv2.contourArea(cv2.convexHull(c)), reverse=True)[:30]:
-            area = cv2.contourArea(cv2.convexHull(c))
+        # Cheap bounding-box filter first: busy scenes give thousands of tiny contours.
+        big = [c for c in contours if (lambda r: r[2] * r[3])(cv2.boundingRect(c)) >= min_area]
+        hulls = sorted(((cv2.contourArea(cv2.convexHull(c)), c) for c in big),
+                       key=lambda t: t[0], reverse=True)[:30]
+        for area, c in hulls:
             if area < min_area:
                 break
             if area > max_area:
@@ -109,6 +112,21 @@ def card_candidates(frame_bgr, min_area_frac=0.08, limit=8):
             if len(found) >= limit:
                 return found
     return found
+
+
+def _plausible(q, shape, min_area_frac):
+    """A snapped outline must still look like a card that fits in the frame: near-parallel
+    lines can intersect far away, and a self-crossing quad warps into garbage."""
+    h, w = shape[:2]
+    q = _order_corners(q)
+    if not cv2.isContourConvex(q.reshape(-1, 1, 2)):
+        return False
+    if (q[:, 0] < -0.02 * w).any() or (q[:, 0] > 1.02 * w).any() \
+            or (q[:, 1] < -0.02 * h).any() or (q[:, 1] > 1.02 * h).any():
+        return False
+    if cv2.contourArea(q) < min_area_frac * w * h:
+        return False
+    return _card_shaped(q) and not _hugs_border(q, shape)
 
 
 def _pick_outline(frame_bgr, cands, prefer):
@@ -127,7 +145,7 @@ def _pick_outline(frame_bgr, cands, prefer):
     return max(cands, key=score)
 
 
-def find_card(frame_bgr, min_area_frac=0.08, prefer=None):
+def find_card(frame_bgr, min_area_frac=0.08, prefer=None, use_model=True):
     """Return the 4 corner points of the most likely card, or None.
 
     prefer: (x0, y0, x1, y1) of the on-screen guide in frame pixels. Outlines that sit
@@ -140,7 +158,7 @@ def find_card(frame_bgr, min_area_frac=0.08, prefer=None):
     side is then snapped to the strongest straight edge near it, ignoring glare gaps.
     The contour outline is kept when the two agree, since it is the more precise."""
     outline = _pick_outline(frame_bgr, card_candidates(frame_bgr, min_area_frac), prefer)
-    if not config.CORNER_MODEL:
+    if not (config.CORNER_MODEL and use_model):
         return outline
     starts = [corners_model(frame_bgr, prefer)]
     if prefer is not None and starts[0] is None:  # model unsure: start from the guide box
@@ -151,10 +169,11 @@ def find_card(frame_bgr, min_area_frac=0.08, prefer=None):
         if rough is None:
             continue
         q, support = snap_to_edges(frame_bgr, rough, with_support=True)
-        if q is not None and _card_shaped(q) and support > best_support:
+        if q is not None and _plausible(q, frame_bgr.shape, min_area_frac) and support > best_support:
             best, best_support = q, support
     if best is None:
         return outline
+    best = _order_corners(best)
     if outline is None:
         return best
     diag = float(np.hypot(*np.ptp(best, 0)))
@@ -169,11 +188,18 @@ def find_card(frame_bgr, min_area_frac=0.08, prefer=None):
 
 # --- Corner model + edge snapping --------------------------------------------------
 _corner_sess = False  # False = not loaded yet, None = unavailable
+_corner_lock = __import__("threading").Lock()  # preview thread and scan job both load it
 _MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 _STD = np.array([0.229, 0.224, 0.225], np.float32)
 
 
 def _corner_session():
+    global _corner_sess
+    with _corner_lock:
+        return _load_corner_session()
+
+
+def _load_corner_session():
     global _corner_sess
     if _corner_sess is False:
         try:
@@ -256,9 +282,19 @@ def snap_to_edges(frame_bgr, quad, scale=0.5, band_frac=0.05, samples=48, passes
     near it: sample gradient profiles across the side, take each peak, fit a line with
     RANSAC (glare gaps and highlight blobs become outliers), intersect the lines."""
     rng = np.random.default_rng(0)
-    img = cv2.resize(frame_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    # Only the area around the quad matters: cut it out before resizing and filtering
+    # (about 3x less work than the whole frame on the Pi).
+    quad = np.float32(quad)
+    h, w = frame_bgr.shape[:2]
+    pad = 2 * band_frac * float(np.hypot(*np.ptp(quad, 0))) + 8
+    x0, y0 = (int(max(0, v)) for v in quad.min(0) - pad)
+    x1, y1 = int(min(w, quad[:, 0].max() + pad)), int(min(h, quad[:, 1].max() + pad))
+    if x1 - x0 < 16 or y1 - y0 < 16:
+        return (None, 0.0) if with_support else None
+    off = np.float32([x0, y0])
+    img = cv2.resize(frame_bgr[y0:y1, x0:x1], None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     g = _edge_strength(img)
-    q = np.float32(quad) * scale
+    q = (quad - off) * scale
     band = band_frac * float(np.hypot(*np.ptp(q, 0)))
     for _ in range(passes):
         c = q.mean(0)
@@ -293,7 +329,8 @@ def snap_to_edges(frame_bgr, quad, scale=0.5, band_frac=0.05, samples=48, passes
         support = min(ln[2] for ln in lines) / samples  # weakest side's share of edge hits
         q = np.float32(corners)
         band = max(4.0, band / 3)
-    return (q / scale, support) if with_support else q / scale
+    q = q / scale + off
+    return (q, support) if with_support else q
 
 
 def sharpness(img_bgr):
