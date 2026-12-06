@@ -53,6 +53,47 @@ def _prep(img_bgr, scale=2.0, mode="otsu"):
     return bw
 
 
+FULL_TEXT_TOP = 0.45  # the whole-card pass skips the art: attacks, Dex line and number
+
+
+def _start_full_text(card_bgr):
+    """Start the whole-card Tesseract pass in the background; returns the process."""
+    if not available():
+        return None
+    img = _prep(card_bgr, 1.0, "otsu")
+    img = img[int(FULL_TEXT_TOP * img.shape[0]):]  # same reads, ~1/2 the pixels
+    ok, png = cv2.imencode(".png", img)
+    if not ok:
+        return None
+    env = dict(os.environ, OMP_THREAD_LIMIT="1")  # OpenMP spin-waits hurt on small cores
+    try:
+        p = subprocess.Popen([TESSERACT, "stdin", "stdout", "--psm", "11", "-l", "eng"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=env)
+    except OSError:
+        return None
+    import threading
+    def feed():
+        try:
+            p.stdin.write(png.tobytes())
+            p.stdin.close()
+        except OSError:
+            pass
+    threading.Thread(target=feed, daemon=True).start()
+    return p
+
+
+def _finish(p, timeout=10):
+    if p is None:
+        return ""
+    try:
+        out, _ = p.communicate(timeout=timeout)
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        p.kill()
+        return ""
+    return out.decode("utf-8", "ignore").strip()
+
+
 def _tesseract(img_gray, psm=7, whitelist=None):
     ok, png = cv2.imencode(".png", img_gray)
     if not ok:
@@ -361,6 +402,10 @@ def read_fields(card_bgr, reader=None, full_text=True):
     reader = reader or field_reader()
     if reader is None:
         return None, card_bgr
+    # The whole-card pass is the slowest step (~half the scan). Tesseract is its own
+    # process, so start it now on the upright card and let it run on another core
+    # while the fixed regions are read; only redo it if the card turns out upside down.
+    pending = _start_full_text(card_bgr) if full_text else None
     best = None
     for flipped in (False, True):  # upright first; only flip when that read looks weak
         img = cv2.rotate(card_bgr, cv2.ROTATE_180) if flipped else card_bgr
@@ -377,7 +422,11 @@ def read_fields(card_bgr, reader=None, full_text=True):
         number, total = _number_from_lines(img, reader)
     text = ""
     if full_text and available():
-        text = _tesseract(_prep(img, 1.0, "otsu"), psm=11)
+        if flipped:
+            if pending is not None:
+                pending.kill()
+            pending = _start_full_text(img)
+        text = _finish(pending)
         if not number:
             number, total = parse_number(text)
     dex = None

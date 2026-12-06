@@ -53,7 +53,16 @@ class CardIndex:
         self.dex = np.array([int(r.get("dex") or 0) for r in rows])
         self.attacks = [[_KEY(a) for a in r.get("attacks") or [] if len(_KEY(a)) >= 4]
                         for r in rows]
+        # attack name -> rows that have it: one substring test per distinct attack
+        # instead of one per card (~10x fewer, and no Python loop over 20k cards)
+        by_attack = {}
+        for i, atk in enumerate(self.attacks):
+            for a in atk:
+                by_attack.setdefault(a, []).append(i)
+        self.attack_rows = {a: np.array(ix, np.int64) for a, ix in by_attack.items()}
+        self.long_names = [n for n in self.names if len(n) >= 4]
         self._hashes = None
+        self._extra = (None, None)
 
     # --- loading -----------------------------------------------------------------
     @classmethod
@@ -71,7 +80,12 @@ class CardIndex:
         if not cards:
             return self
         extra = [card_to_row(c) for c in cards if c["id"] not in self.ids]
-        return CardIndex(self.rows + extra) if extra else self
+        if not extra:
+            return self
+        key = tuple(sorted(r["id"] for r in extra))
+        if self._extra[0] != key:  # rebuilding 20k rows every scan cost ~1 s on the Pi
+            self._extra = (key, CardIndex(self.rows + extra))
+        return self._extra[1]
 
     def card(self, i):
         """Index row -> the app's normal card dict (no prices; fetch those online)."""
@@ -96,9 +110,10 @@ class CardIndex:
                     if abs(len(nm) - len(k)) <= 4:
                         sims[nm] = SequenceMatcher(None, k, nm.lower()).ratio()
         if text and process:  # names elsewhere on the card count for less
-            for nm, sc, _ in process.extract(text[:600], self.names,
-                                             scorer=fuzz.partial_ratio, limit=40):
-                if len(nm) >= 4 and sc >= 90:
+            for nm, sc, _ in process.extract(text[:600], self.long_names,
+                                             scorer=fuzz.partial_ratio, limit=40,
+                                             score_cutoff=90):
+                if sc >= 90:
                     sims[nm] = max(sims.get(nm, 0), 0.85 * sc / 100)
         return sims
 
@@ -119,11 +134,9 @@ class CardIndex:
             s[self.dex == int(f["dex"])] += W_DEX
         blob = _KEY(f.get("text"))
         if blob:
-            for i, atk in enumerate(self.attacks):
-                if atk:
-                    hits = sum(1 for a in atk if a in blob)
-                    if hits:
-                        s[i] += W_ATTACK * hits
+            for a, ix in self.attack_rows.items():
+                if a in blob:
+                    np.add.at(s, ix, W_ATTACK)
         return s
 
     # --- picture check -----------------------------------------------------------

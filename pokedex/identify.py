@@ -181,17 +181,18 @@ def identify(store, card_bgr, index=None):
     res.method = "text"
     res.timing = {"text": time.perf_counter() - t0}
     verified = False
-    if not _confident(ranked):
-        t1 = time.perf_counter()
-        if hashmatch.available() and idx.has_pictures():
-            scores = scores + idx.picture_scores(*hashmatch.hash_image(upright))
-            ranked = cardindex.rank(scores)
-            res.method = "text+picture"
-        if not _confident(ranked):
-            ranked, verified = _verify_pictures(idx, upright, ranked)
-            if verified:
-                res.method += "+verified"
-        res.timing["picture"] = time.perf_counter() - t1
+    t1 = time.perf_counter()
+    # Picture check every time: text alone can't tell reprints of the same card apart
+    # (same name, number and attacks), and the fingerprint costs ~10 ms.
+    if hashmatch.available() and idx.has_pictures():
+        scores = scores + idx.picture_scores(*hashmatch.hash_image(upright))
+        ranked = cardindex.rank(scores)
+        res.method = "text+picture"
+    if not _confident(ranked) or _reprint_tie(idx, ranked):
+        ranked, verified = _verify_pictures(idx, upright, ranked)
+        if verified:
+            res.method += "+verified"
+    res.timing["picture"] = time.perf_counter() - t1
     i, points, conf = ranked[0]
     res.confidence = conf
     if points <= 0:
@@ -205,6 +206,18 @@ def identify(store, card_bgr, index=None):
     if not res.sure and not res.card["id"].startswith(CUSTOM_PREFIX):
         res.note = _mismatch_note(res.card, fields["number"], fields["total"])
     return res
+
+
+def _reprint_tie(idx, ranked, margin=0.5):
+    """The best two are the same Pokémon with nearly the same points: likely reprints,
+    which only the artwork tells apart."""
+    if len(ranked) < 2:
+        return False
+    (i, p1, _), (j, p2, _) = ranked[0], ranked[1]
+    return idx.rows[i]["name"] == idx.rows[j]["name"] and p1 - p2 < margin * W_PICTURE_GAP
+
+
+W_PICTURE_GAP = cardindex.W_PICTURE
 
 
 def _confident(ranked):
@@ -236,15 +249,19 @@ def _verify_pictures(idx, upright, ranked, n=3):
 
 
 def _full_card(store, idx, i):
-    """Full card with prices when online; the index's own row when not."""
+    """The card from what's on the Pokédex: the saved copy (with its last prices) if you
+    have it, else the index row. No network here, so the result shows at once; the
+    app fetches fresh prices in the background afterwards."""
     cid = idx.rows[i]["id"]
+    row = store.get_card(cid)
     if cid.startswith(CUSTOM_PREFIX):
-        return card_from_row(store.get_card(cid))
-    try:
-        return api.get_card(cid)
-    except api.Offline:
-        row = store.get_card(cid)
-        return card_from_row(row) if row else idx.card(i)
+        return card_from_row(row)
+    if row and row["data"]:
+        try:
+            return json.loads(row["data"])
+        except ValueError:
+            pass
+    return idx.card(i)
 
 
 def _identify_online(store, card_bgr, res, seen):

@@ -381,9 +381,14 @@ class App:
         if 0.6 < w / h < 0.8 and cardmod.find_card(frame, use_model=False) is None:
             yield cv2.resize(frame, (config.CARD_W, config.CARD_H)), "photo"  # a straight card photo
             return
-        q = cardmod.find_card(frame, prefer=self.guide_box(frame.shape))
+        box = self.guide_box(frame.shape)
+        q = cardmod.find_card(frame, prefer=box)
         if q is not None:
             yield cardmod.warp_card(frame, q), "outline"
+        if config.TRY_ALL_OUTLINES:  # draft; job_scan only gets here if still unsure
+            for k, q2 in enumerate(cardmod.card_outlines(frame, prefer=box)):
+                if q is None or k > 0:
+                    yield cardmod.warp_card(frame, q2), f"outline{k + 1}"
         yield self.guide_crop(frame), "guide"
 
     def job_scan(self, frame):
@@ -415,8 +420,13 @@ class App:
             options = [res.card] + [c for c in res.alternatives if c["id"] != res.card["id"]]
             options = options[:4]
             self.busy = "Comparing matches…"
-            for c in options:  # fetch the art now so the picker shows pictures
-                c["_img"] = api.card_image(c) if c.get("images") else None
+            # fetch the art now so the picker shows pictures (in parallel: 4 downloads)
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                imgs = list(pool.map(lambda c: api.card_image(c) if c.get("images") else None,
+                                     options))
+            for c, img in zip(options, imgs):
+                c["_img"] = img
             return ("pick", res, card_bgr, options, "Which card is it?")
         self.save_debug(frame, card_bgr, how, res, prefix="last")
         return self.finish_scan(store, res.card, card_bgr, res.note)
@@ -437,16 +447,32 @@ class App:
             store.save_hash(c["id"], *hashmatch.hash_image(card_bgr))
         speech.announce_card(c, api.headline_price(c.get("prices")), is_new)
         c = dict(c, _note=note or "")
-        return ("card", c, is_new, self._card_image_path(c, scan_path))
+        if not c["id"].startswith(identify.CUSTOM_PREFIX):
+            self.refresh_card_later(c["id"], scan_path)
+        cached = config.DATA_DIR / "img" / f"{c['id']}.jpg"  # official art, if downloaded
+        return ("card", c, is_new, cached if cached.exists() else scan_path)
+
+    def refresh_card_later(self, card_id, scan_path=None):
+        """Fetch full details, prices and the official art in the background, and
+        update the card screen if it's still showing that card. Keeps the network
+        (0.3-2 s, up to 15 s on bad Wi-Fi) out of the scan."""
+        def work():
+            store = Store()
+            try:
+                c = api.get_card(card_id)
+            except api.Offline:
+                return
+            except Exception as e:  # never break the scan screen over a price
+                print(f"[refresh] {card_id}: {e}")
+                return
+            store.upsert_card(c)
+            store.save_price(card_id, c.get("prices") or {})
+            self.results.put(("refresh", (card_id, c, self._card_image_path(c, scan_path))))
+        threading.Thread(target=work, daemon=True).start()
 
     def job_pick(self, c, card_bgr):
-        """You picked a card in the picker: load its full details (prices) and save it."""
+        """You picked a card in the picker: save it (details and prices follow)."""
         store = Store()
-        if not c["id"].startswith(identify.CUSTOM_PREFIX):
-            try:
-                c = api.get_card(c["id"])
-            except api.Offline:
-                pass
         return self.finish_scan(store, {k: v for k, v in c.items() if k != "_img"}, card_bgr)
 
     def job_add_own(self, form, card_bgr):
@@ -502,6 +528,13 @@ class App:
             kind, payload = self.results.get_nowait()
         except queue.Empty:
             return
+        if kind == "refresh":  # background price/details update, not a finished job
+            card_id, c, img_path = payload
+            if self.state == "card" and self.card and self.card.get("id") == card_id:
+                self.card = dict(c, _price_at=time.time())
+                self.load_card_image(img_path)
+            self.stats_cache = self.rows_cache = None
+            return
         self.busy = None
         self._frozen = None
         self.stats_cache = self.rows_cache = None
@@ -523,6 +556,17 @@ class App:
             return
         _, self.card, self.card_new, img_path = payload
         self.card.setdefault("_price_at", time.time())
+        self.load_card_image(img_path)
+        if self.card_new or self.state == "scan":
+            self.last_scan = self.card.get("name")
+        self.back_to = self.state if self.state in ("collection", "search", "binder") \
+            else "home"
+        self.confirm_delete = False
+        self.goto("card")
+        self.message = self.card.pop("_note", "") or ""
+        self.invalidate()
+
+    def load_card_image(self, img_path):
         self.card_img = None
         if img_path:
             try:
@@ -532,14 +576,6 @@ class App:
                     img, (int(img.get_width() * scale), int(img.get_height() * scale)))
             except pygame.error:
                 pass
-        if self.card_new or self.state == "scan":
-            self.last_scan = self.card.get("name")
-        self.back_to = self.state if self.state in ("collection", "search", "binder") \
-            else "home"
-        self.confirm_delete = False
-        self.goto("card")
-        self.message = self.card.pop("_note", "") or ""
-        self.invalidate()
 
     # --- navigation ------------------------------------------------------------
     def goto(self, state):

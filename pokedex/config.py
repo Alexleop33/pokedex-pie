@@ -46,13 +46,15 @@ NUMBER_STRIP = (0.0, 0.88, 1.0, 1.0)
 CORNER_MODEL = True
 CORNER_MODEL_PATH = Path(__file__).resolve().parent / "models" / "doccornernet_lean.ort"
 CORNER_AGREE = 0.05
+# DRAFT (off): when a scan is unsure, also try the outline the finder passed over.
+TRY_ALL_OUTLINES = False
 
 # --- Multi-check scanner ------------------------------------------------------
 # Local index of every card (name, number, set total, HP, attacks, image hashes).
 # Build it on the PC with:  python -m pokedex.app build-index   (see README)
 INDEX_PATH = DATA_DIR / "card_index.json.gz"
 OCR_ENGINE = "auto"       # "auto" = PaddleOCR (ONNX) if installed, else Tesseract
-OCR_THREADS = 2           # onnxruntime threads (the Pi Zero 2 W has 4 cores)
+OCR_THREADS = 3           # onnxruntime threads: 3 of the Pi Zero 2 W's 4 cores (Tesseract runs on the 4th)
 SURE_CONFIDENCE = 0.8     # accept without asking at or above this
 ORB_MIN_INLIERS = 15      # picture check: matching points needed to call it certain
 AUTO_SHARP_FRAC = 0.85    # auto-capture waits for a frame this close to the sharpest seen
