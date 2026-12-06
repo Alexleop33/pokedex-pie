@@ -145,6 +145,28 @@ def _pick_outline(frame_bgr, cands, prefer):
     return max(cands, key=score)
 
 
+def card_outlines(frame_bgr, min_area_frac=0.08, prefer=None):
+    """Every distinct outline worth trying, best first: the one find_card picks, then the
+    one it passed over (contour vs corner model). For a second try when a scan is unsure."""
+    first = find_card(frame_bgr, min_area_frac, prefer)
+    others = [_pick_outline(frame_bgr, card_candidates(frame_bgr, min_area_frac), prefer)]
+    if config.CORNER_MODEL:
+        rough = corners_model(frame_bgr, prefer)
+        if rough is not None:
+            q = snap_to_edges(frame_bgr, rough)
+            if q is not None and _plausible(q, frame_bgr.shape, min_area_frac):
+                others.append(_order_corners(q))
+    out = [first] if first is not None else []
+    for q in others:
+        if q is None:
+            continue
+        diag = float(np.hypot(*np.ptp(q, 0)))
+        if all(float(np.abs(_order_corners(q) - _order_corners(o)).sum(1).max()) > 0.02 * diag
+               for o in out):
+            out.append(q)
+    return out
+
+
 def find_card(frame_bgr, min_area_frac=0.08, prefer=None, use_model=True):
     """Return the 4 corner points of the most likely card, or None.
 
