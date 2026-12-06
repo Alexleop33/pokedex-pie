@@ -232,7 +232,7 @@ class BirthdayIntro:
         img = self.wooper
         stand_y = self.text_y + self.letter_top + 2  # feet on the top of the letters
         cx = self.text_x + self.letters.get_width() // 2
-        t_drop, t_land = 0.95, 1.45
+        t_drop, t_land = 0.95, 1.95  # a slow, floaty fall
         if t < t_drop:
             return
         sx, sy = 1.0, 1.0
