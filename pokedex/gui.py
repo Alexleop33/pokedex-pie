@@ -1283,22 +1283,42 @@ class App:
             pygame.draw.line(s, col, (cx, cy), (cx + n * dx, cy), 6)
             pygame.draw.line(s, col, (cx, cy), (cx, cy + n * dy), 6)
 
-        # capsule ball: three quick shakes, a pause, repeat (1.5 s cycle)
-        c = t % 1.5
-        ang = 22 * math.sin(c / 0.9 * 3 * 2 * math.pi) * (1 - c / 0.9) if c < 0.9 else 0
-        img = pygame.transform.rotozoom(ball(112), ang, 1) if ang else ball(112)
-        px, py, R = g.centerx, g.centery + 36, 56      # rocks on its bottom, not its middle
-        a = math.radians(ang)
-        bx, by = px - R * math.sin(a), py - R * math.cos(a)
+        # capsule ball: one big roll in the middle (three shakes), then it shrinks into
+        # the top-right corner and keeps rolling there, out of the way of the card
+        ROLL, MOVE = 0.9, 0.35
+        big, small = 112, 48
+        corner = (g.right - 36, g.top + 36)
         if getattr(self, "_ball_shadow", None) is None:
             self._ball_shadow = pygame.Surface((84, 16), pygame.SRCALPHA)
             pygame.draw.ellipse(self._ball_shadow, (0, 0, 0, 120), self._ball_shadow.get_rect())
-        s.blit(self._ball_shadow, (px - 42, py - 8))
+
+        def wobble(c):   # three shakes that die down, then still
+            return 22 * math.sin(c / ROLL * 3 * 2 * math.pi) * (1 - c / ROLL) if c < ROLL else 0
+
+        if t < ROLL:                                    # first roll, full size, centre
+            ang, d, cx, cy = wobble(t), big, g.centerx, g.centery - 20
+            s.blit(self._ball_shadow, (cx - 42, cy + 28))
+        elif t < ROLL + MOVE:                           # glide + shrink to the corner
+            k = (t - ROLL) / MOVE
+            k = k * k * (3 - 2 * k)
+            ang, d = 0, round(big + (small - big) * k)
+            cx = g.centerx + (corner[0] - g.centerx) * k
+            cy = (g.centery - 20) + (corner[1] - g.centery + 20) * k
+        else:                                           # small, rolling on a 1.5 s cycle
+            c = (t - ROLL - MOVE) % 1.5
+            ang, d, (cx, cy) = wobble(c), small, corner
+            if c >= ROLL:   # button glows red while it waits
+                glow = math.sin((c - ROLL) / 0.6 * math.pi)
+                ang = None
+        R = d / 2                                       # rocks on its bottom, not its middle
+        a = math.radians(ang or 0)
+        bx, by = cx - R * math.sin(a), cy + R - R * math.cos(a)
+        base = ball(d) if d in (big, small) else pygame.transform.smoothscale(ball(big), (d, d))
+        img = pygame.transform.rotozoom(base, ang, 1) if ang else base
         s.blit(img, img.get_rect(center=(round(bx), round(by))))
-        if c >= 0.9:   # button glows red while it waits
-            glow = math.sin((c - 0.9) / 0.6 * math.pi)
+        if ang is None:
             pygame.draw.circle(s, (255, int(250 - 160 * glow), int(250 - 160 * glow)),
-                               (round(bx), round(by)), 9)
+                               (round(bx), round(by)), max(3, d * 9 // 112))
 
         # status: types itself out, Pokédex style
         stage = self.busy.rstrip("…")
