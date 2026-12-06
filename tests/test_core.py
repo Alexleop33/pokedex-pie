@@ -234,7 +234,7 @@ def test_plausible_rejects_runaway_and_crossed_quads():
     import numpy as np
     from pokedex import card
     shape = (720, 1280, 3)
-    good = np.float32([[500, 120], [770, 130], [760, 600], [490, 590]])
+    good = np.float32([[500, 120], [836, 130], [826, 600], [490, 590]])
     assert card._plausible(good, shape, 0.05)
     runaway = good.copy(); runaway[1] = [5000, 130]          # near-parallel sides met far away
     assert not card._plausible(runaway, shape, 0.05)
