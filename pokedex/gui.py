@@ -116,6 +116,30 @@ def draw_heart(surf, center, width, color, thickness=3):
     pygame.draw.polygon(surf, color, pts, thickness)
 
 
+_balls = {}
+
+
+def ball(d):
+    """Our own capsule-ball icon (red top, white bottom, black band, centre button),
+    drawn once at 3x and smoothed down, then cached by size. No sourced art."""
+    if d not in _balls:
+        k = 3
+        D = d * k
+        big = pygame.Surface((D, D), pygame.SRCALPHA)
+        c, r = (D // 2, D // 2), D // 2 - k
+        pygame.draw.circle(big, BLACK, c, r)
+        pygame.draw.circle(big, WHITE, c, r - 3 * k)
+        pygame.draw.circle(big, RED, c, r - 3 * k, draw_top_left=True, draw_top_right=True)
+        pygame.draw.circle(big, RED_HI, (c[0] - r // 3, c[1] - r // 2), r // 6)  # shine
+        band = max(3 * k, D // 14)
+        pygame.draw.rect(big, BLACK, (0, c[1] - band // 2, D, band))
+        pygame.draw.circle(big, BLACK, c, D // 6)
+        pygame.draw.circle(big, WHITE, c, D // 6 - 3 * k)
+        pygame.draw.circle(big, KEY_DARK, c, D // 6 - 3 * k, 2 * k)
+        _balls[d] = pygame.transform.smoothscale(big, (d, d))
+    return _balls[d]
+
+
 def money(v):
     return "—" if v is None else f"${v:,.2f}"
 
@@ -311,6 +335,7 @@ class App:
         if self.busy:
             return
         self.busy = status
+        self.busy_t0 = time.time()
 
         def wrap():
             try:
@@ -365,7 +390,9 @@ class App:
         store = Store()  # sqlite connections are per thread
         # identify() reads the card both ways up itself, so no separate flip retry
         best = None
+        self.busy = "Scanning card…"
         for card_bgr, how in self.scan_crops(frame):
+            self.busy = "Searching the Pokédex…"
             res = identify.identify(store, card_bgr)
             print(f"[scan] crop={how} method={res.method} sure={res.sure} "
                   f"conf={res.confidence:.2f} card={(res.card or {}).get('id')} "
@@ -387,6 +414,7 @@ class App:
             self.save_debug(frame, card_bgr, how, res, prefix="unsure")
             options = [res.card] + [c for c in res.alternatives if c["id"] != res.card["id"]]
             options = options[:4]
+            self.busy = "Comparing matches…"
             for c in options:  # fetch the art now so the picker shows pictures
                 c["_img"] = api.card_image(c) if c.get("images") else None
             return ("pick", res, card_bgr, options, "Which card is it?")
@@ -395,6 +423,7 @@ class App:
 
     def finish_scan(self, store, c, card_bgr, note=""):
         """Save the identified card to the collection and show it."""
+        self.busy = "Registering card…"
         if "prices" in c and c["prices"]:
             store.upsert_card(c)
             store.save_price(c["id"], c["prices"])
@@ -474,6 +503,7 @@ class App:
         except queue.Empty:
             return
         self.busy = None
+        self._frozen = None
         self.stats_cache = self.rows_cache = None
         if kind == "err":
             self.message = payload
@@ -1151,6 +1181,9 @@ class App:
     def draw_scan_full(self):
         """Live camera feed edge to edge, with a card guide and floating controls."""
         s = self.surf
+        if self.busy and self.preview:
+            self.draw_scanning()
+            return
         if self.preview:
             s.blit(self.preview, (0, 0))
         else:
@@ -1186,6 +1219,113 @@ class App:
         hint.midbottom = (W // 2, H - 4)
         pygame.draw.rect(s, BLACK, hint, border_radius=17)
         text(s, msg, hint.center, 16, TEXT, "center")
+
+    def draw_scanning(self):
+        """While a scanned card is processed: the photo freezes under a dark lens,
+        a scan beam sweeps the card, and a capsule ball wobbles like it's catching it.
+        The still parts are composed once per scan, so each frame is a few cheap blits
+        and the CPU stays on OCR."""
+        import math
+        s, g = self.surf, self.guide_rect()
+        if getattr(self, "_frozen", None) is None:
+            f = self.preview.copy()
+            shade = pygame.Surface((W, H), pygame.SRCALPHA)
+            shade.fill((0, 0, 0, 150))
+            pygame.draw.rect(shade, (0, 0, 0, 40), g, border_radius=14)
+            for y in range(g.top + 2, g.bottom - 2, 4):   # faint scanlines over the card
+                pygame.draw.line(shade, (0, 0, 0, 70), (g.left + 3, y), (g.right - 4, y))
+            f.blit(shade, (0, 0))
+            pygame.draw.rect(f, RED, g, 3, border_radius=14)
+            self._frozen = f
+            if getattr(self, "_beam", None) is None:
+                beam = pygame.Surface((g.w - 8, 44), pygame.SRCALPHA)
+                for y in range(44):    # soft glow fading away from a bright core line
+                    a = int(120 * (1 - abs(y - 22) / 22) ** 2)
+                    pygame.draw.line(beam, (*LENS, a), (0, y), (beam.get_width(), y))
+                pygame.draw.line(beam, (200, 240, 255), (0, 22), (beam.get_width(), 22), 2)
+                self._beam = beam
+        s.blit(self._frozen, (0, 0))
+        t = time.time() - getattr(self, "busy_t0", time.time())
+
+        # scan beam, top to bottom and back, 1.2 s a pass
+        k = (t / 1.2) % 2
+        k = k if k < 1 else 2 - k
+        k = k * k * (3 - 2 * k)
+        s.blit(self._beam, (g.left + 4, g.top + 4 + int(k * (g.h - 52))))
+
+        # corner brackets pulse red/white
+        n = 30 + int(8 * (0.5 + 0.5 * math.sin(t * 6)))
+        col = WHITE if int(t * 4) % 2 else RED_HI
+        for cx, cy, dx, dy in ((g.left, g.top, 1, 1), (g.right, g.top, -1, 1),
+                               (g.left, g.bottom, 1, -1), (g.right, g.bottom, -1, -1)):
+            pygame.draw.line(s, col, (cx, cy), (cx + n * dx, cy), 6)
+            pygame.draw.line(s, col, (cx, cy), (cx, cy + n * dy), 6)
+
+        # capsule ball: one big roll in the middle (three shakes), then it shrinks into
+        # the top-right corner and keeps rolling there, out of the way of the card
+        ROLL, MOVE = 0.9, 0.35
+        big, small = 112, 48
+        corner = (g.right - 36, g.top + 36)
+        if getattr(self, "_ball_shadow", None) is None:
+            self._ball_shadow = pygame.Surface((84, 16), pygame.SRCALPHA)
+            pygame.draw.ellipse(self._ball_shadow, (0, 0, 0, 120), self._ball_shadow.get_rect())
+
+        def wobble(c):   # three shakes that die down, then still
+            return 22 * math.sin(c / ROLL * 3 * 2 * math.pi) * (1 - c / ROLL) if c < ROLL else 0
+
+        if t < ROLL:                                    # first roll, full size, centre
+            ang, d, cx, cy = wobble(t), big, g.centerx, g.centery - 20
+            s.blit(self._ball_shadow, (cx - 42, cy + 28))
+        elif t < ROLL + MOVE:                           # glide + shrink to the corner
+            k = (t - ROLL) / MOVE
+            k = k * k * (3 - 2 * k)
+            ang, d = 0, round(big + (small - big) * k)
+            cx = g.centerx + (corner[0] - g.centerx) * k
+            cy = (g.centery - 20) + (corner[1] - g.centery + 20) * k
+        else:                                           # small, rolling on a 1.5 s cycle
+            c = (t - ROLL - MOVE) % 1.5
+            ang, d, (cx, cy) = wobble(c), small, corner
+            if c >= ROLL:   # button glows red while it waits
+                glow = math.sin((c - ROLL) / 0.6 * math.pi)
+                ang = None
+        R = d / 2                                       # rocks on its bottom, not its middle
+        a = math.radians(ang or 0)
+        bx, by = cx - R * math.sin(a), cy + R - R * math.cos(a)
+        base = ball(d) if d in (big, small) else pygame.transform.smoothscale(ball(big), (d, d))
+        img = pygame.transform.rotozoom(base, ang, 1) if ang else base
+        s.blit(img, img.get_rect(center=(round(bx), round(by))))
+        if ang is None:
+            pygame.draw.circle(s, (255, int(250 - 160 * glow), int(250 - 160 * glow)),
+                               (round(bx), round(by)), max(3, d * 9 // 112))
+
+        # status: types itself out, Pokédex style
+        stage = self.busy.rstrip("…")
+        if stage != getattr(self, "_stage", None):
+            self._stage, self._stage_t0 = stage, time.time()
+        shown = stage[:int((time.time() - self._stage_t0) * 40)]
+        dots = "." * (1 + int(t * 2.5) % 3) if len(shown) == len(stage) else ""
+        pill = pygame.Rect(0, 0, 360, 40)
+        pill.midbottom = (W // 2, H - 6)
+        pygame.draw.rect(s, BLACK, pill, border_radius=20)
+        pygame.draw.rect(s, RED, pill, 3, border_radius=20)
+        r = text(s, shown + dots, (pill.x + 52, pill.centery), 18, TEXT, "midleft", pill.w - 70)
+        s.blit(ball(26), (pill.x + 16, pill.centery - 13))
+        if len(shown) < len(stage):   # typing cursor
+            pygame.draw.rect(s, TEXT, (r.right + 3, pill.centery - 9, 8, 18))
+
+    def draw_busy_box(self, center):
+        """Small busy box for other screens: a spinning ball beside the status."""
+        s = self.surf
+        box = pygame.Rect(0, 0, 380, 84)
+        box.center = center
+        pygame.draw.rect(s, BLACK, box, border_radius=12)
+        pygame.draw.rect(s, RED, box, 3, border_radius=12)
+        t = time.time() - getattr(self, "busy_t0", time.time())
+        img = pygame.transform.rotozoom(ball(44), -(t * 360) % 360, 1)
+        s.blit(img, img.get_rect(center=(box.x + 46, box.centery)))
+        dots = "." * (1 + int(t * 2.5) % 3)
+        text(s, self.busy.rstrip("…") + dots, (box.x + 84, box.centery), 24, TEXT, "midleft",
+             box.w - 100)
 
     def draw_scan(self):
         s, v = self.surf, VIEW
@@ -1364,21 +1504,14 @@ class App:
 
     def draw_overlay_full(self):
         if self.busy:
-            box = pygame.Rect(0, 0, 360, 84)
-            box.center = (W // 2, H // 2)
-            pygame.draw.rect(self.surf, BLACK, box, border_radius=12)
-            pygame.draw.rect(self.surf, LENS, box, 3, border_radius=12)
-            text(self.surf, self.busy, box.center, 24, TEXT, "center")
+            self.draw_busy_box((W // 2, H // 2))
 
     def draw_overlay(self):
         s, v = self.surf, (pygame.Rect(0, 0, W, H) if self.full_scan() else self.view())
-        if self.busy:
-            box = pygame.Rect(0, 0, 360, 84)
-            box.center = v.center
-            pygame.draw.rect(s, BLACK, box, border_radius=12)
-            pygame.draw.rect(s, LENS, box, 3, border_radius=12)
-            dots = "." * (1 + (pygame.time.get_ticks() // 400) % 3)
-            text(s, self.busy.rstrip("…") + dots, box.center, 24, TEXT, "center")
+        if self.busy and self.full_scan() and self.preview:
+            pass  # draw_scanning() already shows the status
+        elif self.busy:
+            self.draw_busy_box(v.center)
         elif self.message:
             box = pygame.Rect(v.x + 16, v.bottom - 60, v.w - 32, 46)
             pygame.draw.rect(s, BLACK, box, border_radius=10)
