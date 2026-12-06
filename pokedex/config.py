@@ -15,10 +15,11 @@ PRICE_MAX_AGE_S = 24 * 3600  # re-fetch prices older than this when online
 # --- Camera / card geometry ---------------------------------------------------
 CAPTURE_SIZE = (2304, 1296)   # Camera Module 3 binned mode, fast + sharp enough
 CAMERA_ROTATE_180 = False      # True if the camera is mounted upside down (preview looked flipped with True on the test rig)
-PREVIEW_FRAME_US = 40000       # live preview at 25 fps (lower = more power)
+PREVIEW_FRAME_US = 40000       # camera sensor at 25 fps (lower = more power)
+PREVIEW_FPS = 20               # screen redraws per second while scanning (was 12)
 COLOR_FIX_STRENGTH = 0.8     # 0 = off, 1 = full grey-world white balance
 AUTO_CAPTURE = True           # snap automatically once a card is held steady
-AUTO_STEADY_FRAMES = 6        # detections in a row with the card still
+AUTO_STEADY_FRAMES = 3        # tracker detections in a row with the card still (~4/s on a Pi)
 AUTO_MOVE_PX = 12             # max corner movement (screen px) to count as still
 CARD_W, CARD_H = 630, 880     # warped card size (63 x 88 mm ratio)
 

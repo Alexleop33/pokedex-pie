@@ -302,6 +302,9 @@ class App:
         self.missing = 0
         self.frame_no = 0
         self.best_sharp = 0.0         # sharpest preview while the card is held still
+        self.tracker = getattr(self, "tracker", None)    # card-finding thread (one per app)
+        self.track_frame = self.track_out = None
+        self.track_lock = getattr(self, "track_lock", threading.Lock())
 
     # --- workers ---------------------------------------------------------------
     def run_job(self, status, fn, *args):
@@ -350,7 +353,7 @@ class App:
         """Card crops to try, best guess first: the card outline that best fits the
         on-screen guide, then whatever is inside the guide."""
         h, w = frame.shape[:2]
-        if 0.6 < w / h < 0.8 and cardmod.find_card(frame) is None:
+        if 0.6 < w / h < 0.8 and cardmod.find_card(frame, use_model=False) is None:
             yield cv2.resize(frame, (config.CARD_W, config.CARD_H)), "photo"  # a straight card photo
             return
         q = cardmod.find_card(frame, prefer=self.guide_box(frame.shape))
@@ -802,23 +805,61 @@ class App:
         self.auto = not self.auto
         self.reset_auto()
 
+    TRACK_SCALE = 0.75  # preview size the tracker looks at (0.5 missed ~1/3 more cards)
+
     def track_card(self, frame):
-        """Find the card in the screen-sized preview and auto-capture once it's still."""
-        self.frame_no += 1
-        if self.frame_no % 2:        # every other frame is plenty and saves CPU
-            return
-        small = cv2.resize(frame, (W // 2, H // 2), interpolation=cv2.INTER_AREA)
-        g = self.guide_rect()
-        c = cardmod.find_card(small, min_area_frac=0.12,
-                              prefer=(g.left / 2, g.top / 2, g.right / 2, g.bottom / 2))
-        if c is None:
+        """Hand the newest preview frame to the tracker thread (dropping it if the tracker
+        is still busy), and apply whatever outline it found last. Card finding no longer
+        holds up the preview, so the screen keeps its frame rate on the Pi."""
+        if self.tracker is None:
+            self.track_in = threading.Event()
+            self.track_lock = threading.Lock()
+            self.tracker = threading.Thread(target=self._track_worker, daemon=True)
+            self.tracker.start()
+        with self.track_lock:
+            if self.track_frame is None:
+                self.track_frame = frame.copy()
+                self.track_in.set()
+            out, self.track_out = self.track_out, None
+        if out is not None:
+            self._apply_track(*out)
+
+    def _track_worker(self):
+        while True:
+            self.track_in.wait()
+            self.track_in.clear()
+            with self.track_lock:
+                frame = self.track_frame
+            if frame is None:
+                continue
+            k = self.TRACK_SCALE
+            small = cv2.resize(frame, (int(W * k), int(H * k)), interpolation=cv2.INTER_AREA)
+            g = self.guide_rect()
+            box = (g.left * k, g.top * k, g.right * k, g.bottom * k)
+            try:
+                c = cardmod.find_card(small, min_area_frac=0.12, prefer=box)
+            except Exception as e:  # never let the tracker die silently
+                print(f"[track] {e}")
+                c = None
+            sharp = 0.0
+            if c is not None:
+                x0, y0 = c.min(0).astype(int).clip(0)
+                x1, y1 = c.max(0).astype(int)
+                if x1 > x0 + 8 and y1 > y0 + 8:
+                    sharp = cardmod.sharpness(small[y0:y1, x0:x1])
+            with self.track_lock:
+                self.track_out = (None if c is None else c / k, sharp)
+                self.track_frame = None
+
+    def _apply_track(self, quad, sharp):
+        """Auto-capture once the card has been still and sharp for a few detections."""
+        if quad is None:
             self.quad, self.steady = None, 0
             self.missing += 1
-            if self.missing >= 4:    # card gone for a moment: ready for the next one
+            if self.missing >= 2:    # card gone for a moment: ready for the next one
                 self.armed = True
             return
         self.missing = 0
-        quad = c * 2
         if self.quad is not None and float(abs(quad - self.quad).max()) < config.AUTO_MOVE_PX:
             self.steady += 1
         else:
@@ -826,10 +867,7 @@ class App:
         self.quad = quad
         # Wait for focus: only fire on a frame nearly as sharp as the sharpest seen
         # while the card has been held still.
-        x0, y0 = c.min(0).astype(int).clip(0)
-        x1, y1 = c.max(0).astype(int)
-        sharp = cardmod.sharpness(small[y0:y1, x0:x1]) if x1 > x0 + 8 and y1 > y0 + 8 else 0
-        self.best_sharp = max(getattr(self, "best_sharp", 0.0), sharp)
+        self.best_sharp = max(self.best_sharp, sharp)
         sharp_enough = sharp >= config.AUTO_SHARP_FRAC * self.best_sharp
         if self.auto and self.armed and self.steady >= config.AUTO_STEADY_FRAMES \
                 and sharp_enough and not self.busy:
@@ -1584,7 +1622,7 @@ class App:
                         self.want_shot = False
                         config.DATA_DIR.mkdir(parents=True, exist_ok=True)
                         pygame.image.save(self.surf, str(config.DATA_DIR / "screenshot.png"))
-                self.clock.tick(12 if self.state == "scan" else 30)
+                self.clock.tick(config.PREVIEW_FPS if self.state == "scan" else 30)
                 if self.state == "binder" and self.thumb_fetching and \
                         any(cid not in self.thumbs for cid in self.thumb_fetching):
                     last_draw = 0.0  # redraw soon so freshly downloaded art shows up
