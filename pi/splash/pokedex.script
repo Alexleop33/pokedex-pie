@@ -1,4 +1,5 @@
-# Rotating ball, a progress bar and a time-left guess while the Pi boots.
+# A ball that rolls once in the middle, then shrinks into the bottom-right corner
+# and keeps rolling there; a progress bar and a time-left guess while the Pi boots.
 # Plymouth remembers how long previous boots took (/var/lib/plymouth/boot-duration)
 # and hands us progress (0..1) against that, so the guess learns from past boots.
 Window.SetBackgroundTopColor(0.05, 0.08, 0.10);
@@ -23,9 +24,26 @@ label_sprite = Sprite();
 
 angle = 0;
 progress = 0;
+# after one full roll (2*pi), take ~0.6 s to shrink into the corner
+small = 64;
+margin = 18;
+cx0 = sw / 2;
+cy0 = by + ball.GetHeight() / 2;
+cx1 = sw - margin - small / 2;
+cy1 = sh - margin - small / 2;
+shrink = 0;
 fun refresh() {
   angle = angle + 0.08;
-  ball_sprite.SetImage(ball.Rotate(angle));
+  if (angle > 6.2832 && shrink < 1) shrink = shrink + 0.035;
+  if (shrink > 1) shrink = 1;
+  k = 1 - (1 - shrink) * (1 - shrink) * (1 - shrink);   # ease out
+  size = Math.Int(ball.GetWidth() + (small - ball.GetWidth()) * k);
+  cx = cx0 + (cx1 - cx0) * k;
+  cy = cy0 + (cy1 - cy0) * k;
+  img = ball.Rotate(angle);
+  if (shrink > 0) img = img.Scale(size, size);
+  ball_sprite.SetImage(img);
+  ball_sprite.SetPosition(cx - img.GetWidth() / 2, cy - img.GetHeight() / 2, 10);
 }
 Plymouth.SetRefreshFunction(refresh);
 
