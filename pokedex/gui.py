@@ -26,7 +26,7 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import cv2  # noqa: E402
 import pygame  # noqa: E402
 
-from . import api, camera, card as cardmod, config, hashmatch, identify, speech  # noqa: E402
+from . import api, camera, card as cardmod, config, hashmatch, identify, speech, splash  # noqa: E402
 from .store import Store  # noqa: E402
 
 W, H = 800, 480
@@ -998,36 +998,14 @@ class App:
         pygame.draw.rect(s, SCREEN_LINE, v, 1, border_radius=12)
 
     def draw_boot(self):
-        """Opening animation (~2.4 s): a lens lights up, rings pulse out, title fades in."""
-        s = self.surf
+        """Opening animation (~3.4 s): Wooper hops onto the birthday letters in a mossy glade."""
+        if getattr(self, "intro", None) is None:
+            self.intro = splash.BirthdayIntro((W, H), font(46), draw_heart)
         t = time.time() - self.boot_t0
-        cx, cy = W // 2, H // 2 - 20
-        s.fill(BLACK)
-        ease = lambda x: 1 - (1 - max(0.0, min(1.0, x))) ** 3
-        r = int(8 + 82 * ease((t - 0.15) / 0.7))
-        for i in range(3):  # rings rippling outwards
-            k = (t - 0.5 - i * 0.22) / 0.9
-            if 0 < k < 1:
-                rr = int(r + 170 * ease(k))
-                c = tuple(int(v * (1 - k)) for v in LENS)
-                pygame.draw.circle(s, c, (cx, cy), rr, 3)
-        glow = min(1.0, max(0.0, (t - 0.1) / 0.5))
-        pygame.draw.circle(s, tuple(int(v * glow) for v in LENS_DARK), (cx, cy), r + 10)
-        pygame.draw.circle(s, tuple(int(v * glow) for v in LENS), (cx, cy), r)
-        pygame.draw.circle(s, tuple(int(v * glow) for v in (150, 210, 255)),
-                           (cx - r // 3, cy - r // 3), max(2, r // 4))
-        a = max(0.0, min(1.0, (t - 0.9) / 0.5))
-        if a:
-            col = tuple(int(v * a) for v in WHITE)
-            msg = "Happy Birthday Steph"
-            tw = font(40).size(msg)[0]
-            heart_w = 34
-            x = cx - (tw + 14 + heart_w) // 2
-            text(s, msg, (x, cy + 130), 40, col, "midleft")
-            draw_heart(s, (x + tw + 14 + heart_w // 2, cy + 132), heart_w,
-                       tuple(int(v * a) for v in (255, 110, 140)))
-        if t > 2.6:
+        self.intro.draw(self.surf, t)
+        if t > splash.DURATION:
             self.state = "home"
+            self.intro = None  # free the glade surfaces
 
     def draw_field(self, rect, value, placeholder, key, active=False):
         """Search box. Tapping it opens the keyboard; the X clears it."""
@@ -1495,7 +1473,7 @@ class App:
             self.scroll -= ev.y * 40
         if self.state == "boot":
             if ev.type == pygame.MOUSEBUTTONUP:
-                self.state = "home"  # tap to skip the intro
+                self.state, self.intro = "home", None  # tap to skip the intro
             return
         if ev.type == pygame.MOUSEBUTTONUP and ev.button == 1 and self.state == "binder" \
                 and self.drag_from:
