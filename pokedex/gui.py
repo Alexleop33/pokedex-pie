@@ -1028,7 +1028,7 @@ class App:
         pygame.draw.rect(s, SCREEN_LINE, v, 1, border_radius=12)
 
     def draw_boot(self):
-        """Opening animation (~3.4 s): Wooper hops onto the birthday letters in a mossy glade."""
+        """Opening animation (~5.5 s): Wooper hops onto the birthday letters in a mossy glade."""
         if getattr(self, "intro", None) is None:
             self.intro = splash.BirthdayIntro((W, H), font(46), draw_heart)
         t = time.time() - self.boot_t0
