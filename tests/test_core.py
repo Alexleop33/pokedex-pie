@@ -228,3 +228,17 @@ def test_find_card_falls_back_to_contours_without_model():
         card.find_card(frame, prefer=(470, 100, 800, 620))  # must not raise
     finally:
         config.CORNER_MODEL = old
+
+
+def test_plausible_rejects_runaway_and_crossed_quads():
+    import numpy as np
+    from pokedex import card
+    shape = (720, 1280, 3)
+    good = np.float32([[500, 120], [770, 130], [760, 600], [490, 590]])
+    assert card._plausible(good, shape, 0.05)
+    runaway = good.copy(); runaway[1] = [5000, 130]          # near-parallel sides met far away
+    assert not card._plausible(runaway, shape, 0.05)
+    crossed = good[[0, 2, 1, 3]]                              # self-crossing order
+    assert card._plausible(crossed, shape, 0.05)              # re-ordered, so still the card
+    tiny = good * 0.2
+    assert not card._plausible(tiny, shape, 0.05)

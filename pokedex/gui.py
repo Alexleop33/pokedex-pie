@@ -302,6 +302,7 @@ class App:
         self.missing = 0
         self.frame_no = 0
         self.best_sharp = 0.0         # sharpest preview while the card is held still
+        self.held = 0                 # preview frames left to reuse a corner-model outline
 
     # --- workers ---------------------------------------------------------------
     def run_job(self, status, fn, *args):
@@ -350,7 +351,7 @@ class App:
         """Card crops to try, best guess first: the card outline that best fits the
         on-screen guide, then whatever is inside the guide."""
         h, w = frame.shape[:2]
-        if 0.6 < w / h < 0.8 and cardmod.find_card(frame) is None:
+        if 0.6 < w / h < 0.8 and cardmod.find_card(frame, use_model=False) is None:
             yield cv2.resize(frame, (config.CARD_W, config.CARD_H)), "photo"  # a straight card photo
             return
         q = cardmod.find_card(frame, prefer=self.guide_box(frame.shape))
@@ -809,8 +810,20 @@ class App:
             return
         small = cv2.resize(frame, (W // 2, H // 2), interpolation=cv2.INTER_AREA)
         g = self.guide_rect()
-        c = cardmod.find_card(small, min_area_frac=0.12,
-                              prefer=(g.left / 2, g.top / 2, g.right / 2, g.bottom / 2))
+        box = (g.left / 2, g.top / 2, g.right / 2, g.bottom / 2)
+        # The corner model costs ~6x the contour search, so the preview only uses it
+        # when the contours find nothing (glare, sleeves), and then on every 4th frame.
+        c = cardmod.find_card(small, min_area_frac=0.12, prefer=box, use_model=False)
+        if c is None:
+            if self.frame_no % 8:
+                if getattr(self, "held", 0) > 0:  # a model outline from a moment ago: keep it
+                    self.held -= 1
+                    return
+            else:
+                c = cardmod.find_card(small, min_area_frac=0.12, prefer=box)
+                self.held = 3 if c is not None else 0
+        else:
+            self.held = 0
         if c is None:
             self.quad, self.steady = None, 0
             self.missing += 1
