@@ -28,6 +28,7 @@ except ImportError:  # works without it, just slower
 
 # Points each agreeing check adds (log-evidence). Tuned on simulated scans; see PR notes.
 W_NAME, W_NUM, W_TOTAL, W_HP, W_ATTACK, W_DEX = 6.0, 3.0, 2.0, 2.0, 2.0, 2.0
+ALT_NAME_WEIGHT = 0.97  # a name found off the name bar counts a little less
 W_PICTURE = 4.0          # a near-identical picture fingerprint
 PICTURE_NEAR, PICTURE_FAR = 100, 200   # pHash+dHash bit distance: full points .. none
 
@@ -98,7 +99,7 @@ class CardIndex:
                            if r.get("image") else {})}
 
     # --- text checks -------------------------------------------------------------
-    def _name_scores(self, name, text):
+    def _name_sims(self, name):
         sims = {}
         if name and len(_KEY(name)) >= 3:
             if process:
@@ -109,6 +110,17 @@ class CardIndex:
                 for nm in self.names:
                     if abs(len(nm) - len(k)) <= 4:
                         sims[nm] = SequenceMatcher(None, k, nm.lower()).ratio()
+        return sims
+
+    def name_match(self, name):
+        """How well the read name matches the closest card name (0..1)."""
+        return max(self._name_sims(name).values(), default=0.0)
+
+    def _name_scores(self, name, text, alts=()):
+        sims = self._name_sims(name)
+        for alt in alts:  # other lines from the top of the card (Trainer/Energy names)
+            for nm, sc in self._name_sims(alt).items():
+                sims[nm] = max(sims.get(nm, 0), ALT_NAME_WEIGHT * sc)
         if text and process:  # names elsewhere on the card count for less
             for nm, sc, _ in process.extract(text[:600], self.long_names,
                                              scorer=fuzz.partial_ratio, limit=40,
@@ -120,7 +132,7 @@ class CardIndex:
     def text_scores(self, f):
         """Points per card from the text fields (dict from ocr.read_fields)."""
         s = np.zeros(len(self.rows), np.float32)
-        for nm, sc in self._name_scores(f.get("name"), f.get("text")).items():
+        for nm, sc in self._name_scores(f.get("name"), f.get("text"), f.get("name_alts") or ()).items():
             pts = W_NAME * max(0.0, (sc - 0.6) / 0.4)
             if pts:
                 s[self.by_name[nm]] += pts

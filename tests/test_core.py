@@ -242,3 +242,23 @@ def test_plausible_rejects_runaway_and_crossed_quads():
     assert card._plausible(crossed, shape, 0.05)              # re-ordered, so still the card
     tiny = good * 0.2
     assert not card._plausible(tiny, shape, 0.05)
+
+
+def test_trainer_label_is_not_a_name():
+    for t in ("TRAINER", "Supporter", "Pokémon Tool", "ITEM", "Special Energy"):
+        assert ocr.is_label(t)
+    for t in ("Bill", "Professor Oak", "Energy Removal", "Pikachu"):
+        assert not ocr.is_label(t)
+
+
+def test_name_from_lines_under_the_trainer_label():
+    rows = [{"id": "base1-91", "name": "Bill", "number": "91", "total": 102, "hp": None,
+             "attacks": [], "dex": None},
+            {"id": "base1-88", "name": "Professor Oak", "number": "88", "total": 102,
+             "hp": None, "attacks": [], "dex": None}]
+    idx = cardindex.CardIndex(_index().rows + rows)
+    # name box read the banner; the lines under it hold the real name
+    f = _fields(name="", name_alts=["Professor0ak"], number="88", total="102")
+    r = cardindex.rank(idx.text_scores(f))
+    assert idx.rows[r[0][0]]["id"] == "base1-88"
+    assert idx.name_match("TOOINCO") < 0.86 <= idx.name_match("Metapod")
