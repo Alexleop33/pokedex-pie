@@ -138,6 +138,9 @@ def _dedupe(cards):
     return out
 
 
+NAME_SURE = 0.86  # name box read this close to a real card name: no fallback
+
+
 def identify(store, card_bgr, index=None):
     """Card photo (already flattened) -> Result.
 
@@ -167,10 +170,18 @@ def identify(store, card_bgr, index=None):
 
     t0 = time.perf_counter()
     fields, upright = ocr.read_fields(card_bgr)
+    # Trainer/Supporter/Item/Energy cards print a label where the name bar is, so the
+    # name box reads "TRAINER" (or junk from the banner). Look for the real name on
+    # the other text lines at the top of the card.
+    if ocr.is_label(fields["name"]) or idx.name_match(fields["name"]) < NAME_SURE:
+        if ocr.is_label(fields["name"]):
+            fields["name"] = ""
+        fields["name_alts"] = ocr.read_name_lines(upright)
     res.ocr = dict(name=fields["name"], raw_name=fields["raw_name"], hp=fields["hp"],
                    number=fields["number"], set_total=fields["total"],
                    flipped=fields["flipped"], dex=fields["dex"],
-                   full_text=" ".join(fields["text"].split())[:300])
+                   full_text=" ".join(fields["text"].split())[:300],
+                   name_alts=fields.get("name_alts", []))
     scores = idx.text_scores(fields)
     for d, c in seen:  # cards you scanned before that look alike
         i = idx.ids.get(c["id"])

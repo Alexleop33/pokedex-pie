@@ -393,6 +393,43 @@ def _number_from_lines(card_bgr, reader):
     return None, None
 
 
+# Printed labels that sit where a Pokémon's name would be on Trainer and Energy cards.
+LABEL_WORDS = ("TRAINER", "SUPPORTER", "ITEM", "STADIUM", "TOOL", "POKEMON TOOL", "ENERGY",
+               "BASIC ENERGY", "SPECIAL ENERGY", "TECHNICAL MACHINE", "ACE SPEC")
+NAME_STRIP = (0.0, 0.0, 1.0, 0.3)  # top of the card: banner, label and name rows
+_NOT_NAME = re.compile(r"evolves|evolution|put .* on|\bfrom\b|\bHP\b", re.I)
+
+
+def is_label(text):
+    """True for 'Trainer', 'SUPPORTER', 'Pokemon Tool'... (a type label, not a name)."""
+    k = re.sub(r"[^A-Z ]", "", text.upper().replace("É", "E")).strip()
+    return k in LABEL_WORDS
+
+
+def read_name_lines(card_bgr, reader=None, max_lines=6):
+    """Fallback name candidates: every text line in the top strip of the card.
+
+    Trainer, Supporter, Item and Energy cards print a type label where a Pokémon's
+    name goes, and the name sits on its own row under it (WOTC: under the TRAINER
+    banner; modern: under 'Trainer ... Supporter'). The fixed name box then reads
+    the label. Finding the lines instead works for every layout."""
+    reader = reader or field_reader()
+    finder = line_finder()
+    if finder is None or not isinstance(reader, PaddleReader):
+        return []
+    lines = finder.lines(cardmod.crop(card_bgr, NAME_STRIP))
+    if not lines:
+        return []
+    out = []
+    for t in reader.read([("line", im) for im in lines[:max_lines]]):
+        if _NOT_NAME.search(t):
+            continue
+        name = re.sub(r"\s*Stadium Card\s*$", "", clean_name(t), flags=re.I)
+        if len(_KEY(name)) >= 3 and not is_label(name) and name not in out:
+            out.append(name)
+    return out
+
+
 def read_fields(card_bgr, reader=None, full_text=True):
     """Read the fixed regions, trying both ways up and keeping the better read.
 
